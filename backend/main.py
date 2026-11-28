@@ -278,6 +278,16 @@ def create_app(data_directory=None, frontend_directory=None, app_updater=None):
             (content_id, details["language"], json.dumps(details, ensure_ascii=False)),
         )
 
+    def saved_store_details(db, content_id):
+        row = db.execute("SELECT details FROM store_about WHERE content_id=?", (content_id,)).fetchone()
+        return json.loads(row["details"]) if row else None
+
+    def confirmed_store_product(db, content_id):
+        row = db.execute("SELECT value FROM settings WHERE key=?", (STORE_PRODUCT_SETTING + content_id,)).fetchone()
+        if row and row["value"].startswith(CONFIRMED_STORE_PRODUCT):
+            return row["value"].removeprefix(CONFIRMED_STORE_PRODUCT)
+        return None
+
     @app.get("/api/games/{game_id}/about")
     def game_about(game_id: int):
         with database.connect() as db:
@@ -285,19 +295,23 @@ def create_app(data_directory=None, frontend_directory=None, app_updater=None):
             content_id = item["content_id"]
             if not playstation_url(content_id):
                 return None
-            cached = db.execute("SELECT details FROM store_about WHERE content_id=?", (content_id,)).fetchone()
-        saved = json.loads(cached["details"]) if cached else None
+            saved = saved_store_details(db, content_id)
+            confirmed = confirmed_store_product(db, content_id)
         saved_description = saved.get("description") if saved else None
         if saved_description and "localization" in saved:
             return saved
 
         try:
             with httpx.Client(timeout=httpx.Timeout(18, connect=5), follow_redirects=False) as client:
-                details = artwork.store_lookup(
-                    client, item["title"], content_id,
-                    lambda client, product: playstation_about(client, product, platform=store_platform(content_id)),
-                    allow_cross_platform=True, is_usable=lambda result: saved_description or result.get("description"),
-                )
+                platform = store_platform(content_id)
+                if confirmed:
+                    details = playstation_about(client, confirmed, platform=platform)
+                else:
+                    details = artwork.store_lookup(
+                        client, item["title"], content_id,
+                        lambda client, product: playstation_about(client, product, platform=platform),
+                        allow_cross_platform=True, is_usable=lambda result: saved_description or result.get("description"),
+                    )
         except StoreMatchRequired as error:
             return {"match_options": error.options}
         except httpx.HTTPStatusError as error:
@@ -312,8 +326,28 @@ def create_app(data_directory=None, frontend_directory=None, app_updater=None):
             if saved_description and saved["language"] == "ru" and details["language"] != "ru":
                 details = {**saved, "localization": details["localization"]}
             with database.connect() as db:
+                if confirmed_store_product(db, content_id) != confirmed:
+                    return saved_store_details(db, content_id)
                 save_store_details(db, content_id, details)
         return details or saved
+
+    @app.get("/api/games/{game_id}/store-product")
+    def store_product_options(game_id: int):
+        with database.connect() as db:
+            item = required_game(db, game_id)
+            content_id = item["content_id"]
+            if not playstation_url(content_id):
+                raise HTTPException(422, "Некорректный Content ID")
+            current = confirmed_store_product(db, content_id)
+            if not current:
+                saved = saved_store_details(db, content_id) or {}
+                url = saved.get("url") or ""
+                product = url.partition("/product/")[2]
+                if url.startswith("https://store.playstation.com/") and playstation_url(product):
+                    current = product
+        with httpx.Client(timeout=httpx.Timeout(12, connect=5), follow_redirects=False) as client:
+            _, options = find_store_matches(client, item["title"], content_id, all_editions=True)
+        return {"match_options": options, "current_product": current}
 
     @app.put("/api/games/{game_id}/store-product")
     def choose_store_product(game_id: int, choice: StoreChoiceInput):
@@ -324,7 +358,7 @@ def create_app(data_directory=None, frontend_directory=None, app_updater=None):
             raise HTTPException(422, "Некорректный Content ID")
         try:
             with httpx.Client(timeout=httpx.Timeout(12, connect=5), follow_redirects=False) as client:
-                _, options = find_store_matches(client, item["title"], package_id)
+                _, options = find_store_matches(client, item["title"], package_id, all_editions=True)
                 if choice.product_id not in {option["id"] for option in options}:
                     raise HTTPException(409, "Вариант устарел. Повтори поиск.")
                 details = playstation_about(client, choice.product_id, platform=store_platform(package_id))

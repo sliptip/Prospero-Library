@@ -214,7 +214,6 @@ export function GameEditor({ game, close, save }: { game?: Game; close: () => vo
             </label>)}
           </div>)}
         </div>
-        <label className="field span-two">Примечания<textarea name="notes" rows={3} maxLength={12000} defaultValue={game?.notes || ''} /></label>
         <div className="span-two dlc-editor">
           <h3>Дополнения</h3>
           {dlc.map((item, index) => <div className="dlc-form" key={index}>
@@ -276,6 +275,7 @@ export function GameEditor({ game, close, save }: { game?: Game; close: () => vo
             </ul>}
           </div>
         </div>
+        <label className="field span-two">Примечания<textarea name="notes" rows={3} maxLength={12000} defaultValue={game?.notes || ''} /></label>
         {error && <p className="error span-two" role="alert">{error}</p>}
       </div>
       <div className="dialog-footer"><button type="button" disabled={busy} className="button outlined" onClick={close}>Отмена</button>
@@ -421,40 +421,64 @@ function DiskFile({ label, status, path, details }: {
 
 type AboutState = { status: 'loading' } | { status: 'ready'; game: GameAbout | null }
   | { status: 'error'; message: string } | { status: 'choice'; options: StoreMatch[] }
+type StoreEditions = { match_options: StoreMatch[]; current_product: string | null }
+type EditionPicker = { status: 'loading' } | { status: 'error'; message: string }
+  | { status: 'ready'; editions: StoreEditions }
 
-function AboutGameDialog({ about, close, retry, choose }: {
-  about: AboutState; close: () => void; retry: () => void; choose: (id: string) => Promise<void>;
+function AboutGameDialog({ about, close, retry, loadEditions, choose }: {
+  about: AboutState; close: () => void; retry: () => void;
+  loadEditions: () => Promise<StoreEditions>; choose: (id: string) => Promise<void>;
 }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [picker, setPicker] = useState<EditionPicker | null>(null)
+  const editions = picker?.status === 'ready' ? picker.editions : null
+  const options = editions?.match_options ?? (about.status === 'choice' ? about.options : null)
+
+  async function openPicker() {
+    setPicker({ status: 'loading' })
+    try { setPicker({ status: 'ready', editions: await loadEditions() }) }
+    catch (failure) { setPicker({ status: 'error', message: (failure as Error).message }) }
+  }
+
   async function select(productId: string) {
     setBusy(true)
     setError('')
-    try { await choose(productId) }
+    try {
+      await choose(productId)
+      setPicker(null)
+    }
     catch (failure) { setError((failure as Error).message) }
     finally { setBusy(false) }
   }
   return <Dialog title="Об игре" close={() => { if (!busy) close() }} wide>
     <div className="dialog-body about-game-body">
-      {about.status === 'loading' && <p className="muted" role="status">Загружаю описание…</p>}
-      {about.status === 'error' && <div className="section-heading">
+      {picker?.status === 'loading' && <p className="muted" role="status">Ищу издания в PlayStation Store…</p>}
+      {picker?.status === 'error' && <div className="section-heading">
+        <p className="muted" role="alert">{picker.message}</p>
+        <button className="text-button" onClick={() => void openPicker()}>Повторить</button>
+      </div>}
+      {!picker && about.status === 'loading' && <p className="muted" role="status">Загружаю описание…</p>}
+      {!picker && about.status === 'error' && <div className="section-heading">
         <p className="muted" role="status">{about.message}</p>
         <button className="text-button" onClick={retry}>Повторить</button>
       </div>}
-      {about.status === 'choice' && <>
+      {options?.length === 0 && <p className="muted">Не удалось найти издания в PlayStation Store.</p>}
+      {!!options?.length && <>
         <p className="muted">Выбери карточку PlayStation Store для этой игры.</p>
         <ul className="store-dlc-list" aria-label="Карточки PlayStation Store">
-          {about.options.map(option => <li key={option.id}>
+          {options.map(option => <li key={option.id}>
             <div><strong>{option.name}</strong><p>{option.platform} · {option.id}</p></div>
-            <button type="button" className="text-button" disabled={busy}
-              aria-label={'Выбрать ' + option.name + ' ' + option.id}
-              onClick={() => void select(option.id)}>Выбрать</button>
+            {option.id === editions?.current_product ? <small className="muted">Выбрано</small>
+              : <button type="button" className="text-button" disabled={busy}
+                aria-label={'Выбрать ' + option.name + ' ' + option.id}
+                onClick={() => void select(option.id)}>Выбрать</button>}
           </li>)}
         </ul>
         {busy && <p className="muted" role="status">Проверяю карточку…</p>}
         {error && <p className="error" role="alert">{error}</p>}
       </>}
-      {about.status === 'ready' && <>
+      {!picker && about.status === 'ready' && <>
         {about.game?.description ? <>
           {about.game.language === 'en' && <p className="muted about-game-language">Описание на английском</p>}
           <p className="about-game-description" lang={about.game.language}>{about.game.description}</p>
@@ -464,6 +488,11 @@ function AboutGameDialog({ about, close, retry, choose }: {
         </a>}
       </>}
     </div>
+    {(picker || about.status === 'ready' || about.status === 'error') && <div className="dialog-footer">
+      {picker ? <button type="button" className="button outlined" disabled={busy || picker.status === 'loading'}
+        onClick={() => { setPicker(null); setError('') }}>Назад к описанию</button>
+        : <button type="button" className="button outlined" onClick={() => void openPicker()}><Pencil size={15} /> Сменить издание</button>}
+    </div>}
   </Dialog>
 }
 
@@ -574,6 +603,7 @@ export function GamePage({ game, back, edit, art, updates, updating, removed, on
       </div>
     </section>
     {showAbout && <AboutGameDialog about={about} close={() => setShowAbout(false)}
+      loadEditions={() => api<StoreEditions>(`/games/${game.id}/store-product`)}
       retry={() => setAboutAttempt(value => value + 1)} choose={chooseStoreProduct} />}
     <div className="detail-grid">
       <section className="panel">

@@ -903,6 +903,7 @@ class LocalCatalogTest(unittest.TestCase):
 
         requests = []
         default = None
+        second_available = False
         active = [
             {"productId": product, "productType": "FULL_GAME", "name": "TUNIC"},
             {"productId": second, "productType": "GAME_BUNDLE", "name": "TUNIC"},
@@ -921,13 +922,14 @@ class LocalCatalogTest(unittest.TestCase):
                 return httpx.Response(200, text=page("en-gb", {"conceptId": "10002475"}, {"Concept:10002475": root}))
             if request.url.path.endswith(package):
                 return httpx.Response(302, headers={"Location": "/en-gb/error"})
-            if url == artwork.playstation_url(product, "ru-ua") or url == artwork.playstation_url(other_platform, "ru-ua"):
+            available = [product, other_platform] + ([second] if second_available else [])
+            if url in [artwork.playstation_url(edition, "ru-ua") for edition in available]:
                 selected = url.rsplit("/", 1)[-1]
                 detail = {"id": selected, "storeDisplayClassification": "FULL_GAME",
                           "descriptions": [{"type": "LONG", "value": "Описание игры на русском языке."}],
                           "media": [{"role": "MASTER", "type": "IMAGE", "url": cover}]}
                 return httpx.Response(200, text=page("ru-ua", {"productId": selected}, {"Product:" + selected: detail}))
-            if request.url.path.endswith(product):
+            if request.url.path.endswith((product, second)):
                 return httpx.Response(404)
             raise AssertionError(f"Unexpected Store request: {url}")
 
@@ -955,6 +957,20 @@ class LocalCatalogTest(unittest.TestCase):
             requests.clear()
             self.assertEqual(self.client.get("/api/games/1/store-dlc").json(), [])
             self.assertEqual(requests[0], artwork.playstation_url(product, "ru-ua"))
+            self.assertEqual(self.initial()["content_id"], package)
+
+            active.append({"productId": package, "productType": "FULL_GAME", "name": "TUNIC Standard Edition"})
+            editions = self.client.get(choose).json()
+            self.assertEqual(editions["current_product"], product)
+            self.assertEqual([row["id"] for row in editions["match_options"]], [product, second, package])
+            self.assertEqual(self.client.put(choose, json={"product_id": second}).status_code, 502)
+            self.assertEqual(self.client.get(about).json(), selected.json())
+            self.assertEqual(self.client.get(choose).json()["current_product"], product)
+            second_available = True
+            switched = self.client.put(choose, json={"product_id": second})
+            self.assertEqual(switched.status_code, 200, switched.text)
+            self.assertEqual(self.client.get(about).json()["url"], artwork.playstation_url(second, "ru-ua"))
+            self.assertEqual(self.client.get(choose).json()["current_product"], second)
             self.assertEqual(self.initial()["content_id"], package)
 
             active[:] = [{"productId": other_platform, "productType": "FULL_GAME", "name": "TUNIC"}]

@@ -126,9 +126,10 @@ def store_title_label(title):
 
 
 class PlayStationEditionLinks(HTMLParser):
-    def __init__(self, title, content_id):
+    def __init__(self, title, content_id, *, include_package=False):
         super().__init__()
         self.content_id = content_id
+        self.include_package = include_package
         self.labels = {title, "standard edition", title + " standard edition", "通常版"}
         self.product = None
         self.text = []
@@ -152,7 +153,8 @@ class PlayStationEditionLinks(HTMLParser):
             product = url.path.rstrip("/").rsplit("/", 1)[-1]
             if (url.scheme == "https" and url.netloc == "store.playstation.com"
                     and re.fullmatch(r"/[a-z]{2}-[a-z]{2}/product/[^/]+/?", url.path)
-                    and product != self.content_id and same_store_title(self.content_id, product)):
+                    and (self.include_package or product != self.content_id)
+                    and same_store_title(self.content_id, product)):
                 self.product = product
                 self.label = attributes.get("aria-label") or ""
                 self.text = []
@@ -185,13 +187,13 @@ def full_store_offer(data, *, product_id=None):
     return None
 
 
-def find_store_matches(client, title, content_id):
+def find_store_matches(client, title, content_id, *, all_editions=False):
     name = store_title_label(title)
     if not name or name == content_id[7:16].lower():
         return None, []
     locale = {"EP": "en-gb", "JP": "ja-jp", "HP": "en-hk"}.get(content_id[:2], "en-us")
     slug = quote(name.replace(" ", "-"), safe="-")
-    links = PlayStationEditionLinks(name, content_id)
+    links = PlayStationEditionLinks(name, content_id, include_package=all_editions)
     try:
         page = bounded_get(client, f"https://www.playstation.com/{locale}/games/{slug}/", 4_000_000)
         links.feed(page.decode("utf-8", errors="replace"))
@@ -203,12 +205,13 @@ def find_store_matches(client, title, content_id):
     choices = {}
     entries = links.offer.get("skus")
     for entry in [links.offer, *(entries[:20] if isinstance(entries, list) else [])]:
-        if isinstance(entry, dict) and (offer := full_store_offer(entry)) and offer["id"] != content_id:
+        if (isinstance(entry, dict) and (offer := full_store_offer(entry))
+                and (all_editions or offer["id"] != content_id)):
             choices[offer["id"]] = offer
     for product in sorted(links.matches):
         choices.setdefault(product, {"id": product, "name": title, "platform": store_platform(product)})
     exact = [product for product in choices if same_store_title(content_id, product)]
-    if len(exact) == 1:
+    if not all_editions and len(exact) == 1:
         return exact[0], list(choices.values())
 
     concept = links.offer.get("conceptId") or links.concept_id
@@ -223,13 +226,15 @@ def find_store_matches(client, title, content_id):
                         if key.startswith("Product:") and isinstance(entry, dict) and (
                             offer := full_store_offer(entry, product_id=key.removeprefix("Product:"))
                         ):
-                            if offer["id"] != content_id:
+                            if all_editions or offer["id"] != content_id:
                                 choices[offer["id"]] = offer
-                if (default in choices and same_store_title(content_id, default)
+                if (not all_editions and default in choices and same_store_title(content_id, default)
                         and store_title_label(choices[default]["name"]) == name):
                     return default, list(choices.values())
         except (httpx.HTTPError, KeyError, TypeError, ValueError, AttributeError):
             pass
+    if all_editions:
+        return None, list(choices.values())
     exact = [product for product in choices if same_store_title(content_id, product)]
     if len(exact) == 1:
         return exact[0], list(choices.values())
@@ -791,9 +796,13 @@ class Artwork:
                 continue
             if product not in (cached, content_id) and self.database is not None and not (confirmed and cached):
                 with self.database.connect() as db:
-                    db.execute("INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                               (setting, product))
-                logger.info("PlayStation Store: для PKG %s найдена карточка %s", content_id, product)
+                    changed = db.execute(
+                        """INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                           WHERE settings.value NOT LIKE ?""",
+                        (setting, product, CONFIRMED_STORE_PRODUCT + "%"),
+                    ).rowcount
+                if changed:
+                    logger.info("PlayStation Store: для PKG %s найдена карточка %s", content_id, product)
             return result
         if partial is not None:
             return partial
