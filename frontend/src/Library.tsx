@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
-import { ArrowDownUp, ArrowRight, ChevronDown, CircleArrowUp, CircleCheck, Gamepad2, Grid2X2, GripVertical, LibraryBig, List, Plus, SlidersHorizontal, X } from 'lucide-react'
+import { ArrowDownUp, ArrowRight, ChevronDown, CircleArrowUp, CircleCheck, Gamepad2, Grid2X2, GripVertical, LibraryBig, List, ScanLine, SlidersHorizontal, X } from 'lucide-react'
 import { Game, PatchInfo, availableDlcCount, gameCount, patchCacheNote, patchLabel, russianSupport, sizeText, stored } from './model'
 
-type Props = { games: Game[]; hideRecent: boolean; query: string; open: (game: Game) => void; add: () => void; swap: (source: number, target: number) => Promise<void> }
+type Props = { games: Game[]; hideRecent: boolean; query: string; open: (game: Game) => void; scan: () => void;
+  scanning: boolean; swap: (source: number, target: number) => Promise<void> }
 type Sort = 'added_at' | 'title' | 'release_date' | 'size_bytes' | 'update' | 'manual'
 type Filters = { dlc: boolean; ru_text: boolean; ru_audio: boolean; update: boolean }
 const defaults = { dlc: false, ru_text: false, ru_audio: false, update: false }
@@ -49,7 +50,7 @@ function Hero({ game, open }: { game: Game; open: () => void }) {
   </section>
 }
 
-export function Library({ games, hideRecent, query, open, add, swap }: Props) {
+export function Library({ games, hideRecent, query, open, scan, scanning, swap }: Props) {
   const [platform, setPlatform] = useState(() => stored<'all' | 'PS5' | 'PS4'>('prospero-platform', 'all'))
   const [mode, setMode] = useState(() => stored<'grid' | 'list'>('prospero-mode', 'grid'))
   const [sort, setSort] = useState(() => stored<Sort>('prospero-sort', 'added_at'))
@@ -163,8 +164,8 @@ export function Library({ games, hideRecent, query, open, add, swap }: Props) {
       {!filtered.length ? <div className="empty-state">
         <LibraryBig size={28} />
         <strong>{games.length ? 'Игры не найдены' : 'Шкаф пока пуст'}</strong>
-        <p>{games.length ? 'Измените поиск или фильтры.' : 'Добавьте игру вручную или укажите папку коллекции в настройках.'}</p>
-        {!games.length && <button className="button primary" onClick={add}><Plus size={17} /> Добавить игру</button>}
+        <p>{games.length ? 'Измените поиск или фильтры.' : 'Добавь игры из папок с PKG.'}</p>
+        {!games.length && <button className="button outlined" disabled={scanning} onClick={scan}><ScanLine size={17} /> Добавить игры</button>}
       </div> : <div className={mode === 'grid' ? 'shelf' : 'game-list'}>
         {filtered.map(game => {
           const dlcCount = mode === 'grid' ? availableDlcCount(game) : 0
@@ -214,7 +215,6 @@ export function Library({ games, hideRecent, query, open, add, swap }: Props) {
             onDragEnd={() => { setDragging(null); setDropTarget(null) }}><GripVertical size={17} /></button>}
         </div>
         })}
-        {mode === 'grid' && !search && platform === 'all' && !activeFilters && <button className="add-tile" onClick={add}><Plus size={22} />Добавить игру</button>}
       </div>}
     </section>
   </>

@@ -24,9 +24,10 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import __version__, catalog, patches, scanner
 from .app_updates import UpdateError
-from .artwork import (ARTWORK_KEYS, ART_NAME, IMAGE_HOSTS, MAX_IMAGE, PS_STORE_SOURCE, STORE_PRODUCT_SETTING, Artwork,
-                      link_local_dlc, playstation_about, playstation_dlc, playstation_dlc_description, playstation_url,
-                      store_image, store_platform)
+from .artwork import (ARTWORK_KEYS, ART_NAME, CONFIRMED_STORE_PRODUCT, IMAGE_HOSTS, MAX_IMAGE, PS_STORE_SOURCE,
+                      STORE_PRODUCT_SETTING, Artwork, StoreMatchRequired, find_store_matches, link_local_dlc,
+                      playstation_about, playstation_dlc, playstation_dlc_description, playstation_url, store_image,
+                      store_platform)
 from .backup import BUNDLE_NAME, create_backup, restore_backup
 from .database import APP_DIRECTORY, BASE, Database, app_data_directory
 from .jobs import Jobs
@@ -66,6 +67,10 @@ class BackupInput(BaseModel):
 
 class ArtworkInput(BaseModel):
     token: str = Field(max_length=80)
+
+
+class StoreChoiceInput(BaseModel):
+    product_id: str = Field(min_length=1, max_length=80)
 
 
 class GameSwap(BaseModel):
@@ -264,6 +269,15 @@ def create_app(data_directory=None, frontend_directory=None, app_updater=None):
         with database.connect() as db:
             return required_game(db, game_id)
 
+    def save_store_details(db, content_id, details):
+        db.execute(
+            """INSERT INTO store_about(content_id,language,details) VALUES (?,?,?)
+               ON CONFLICT(content_id) DO UPDATE SET language=excluded.language, details=excluded.details
+               WHERE store_about.language != 'ru' OR excluded.language = 'ru'
+                  OR COALESCE(json_extract(store_about.details, '$.description'), '') = ''""",
+            (content_id, details["language"], json.dumps(details, ensure_ascii=False)),
+        )
+
     @app.get("/api/games/{game_id}/about")
     def game_about(game_id: int):
         with database.connect() as db:
@@ -284,6 +298,8 @@ def create_app(data_directory=None, frontend_directory=None, app_updater=None):
                     lambda client, product: playstation_about(client, product, platform=store_platform(content_id)),
                     allow_cross_platform=True, is_usable=lambda result: saved_description or result.get("description"),
                 )
+        except StoreMatchRequired as error:
+            return {"match_options": error.options}
         except httpx.HTTPStatusError as error:
             if saved:
                 return saved
@@ -296,14 +312,34 @@ def create_app(data_directory=None, frontend_directory=None, app_updater=None):
             if saved_description and saved["language"] == "ru" and details["language"] != "ru":
                 details = {**saved, "localization": details["localization"]}
             with database.connect() as db:
-                db.execute(
-                    """INSERT INTO store_about(content_id,language,details) VALUES (?,?,?)
-                       ON CONFLICT(content_id) DO UPDATE SET language=excluded.language, details=excluded.details
-                       WHERE store_about.language != 'ru' OR excluded.language = 'ru'
-                          OR COALESCE(json_extract(store_about.details, '$.description'), '') = ''""",
-                    (content_id, details["language"], json.dumps(details, ensure_ascii=False)),
-                )
+                save_store_details(db, content_id, details)
         return details or saved
+
+    @app.put("/api/games/{game_id}/store-product")
+    def choose_store_product(game_id: int, choice: StoreChoiceInput):
+        with database.connect() as db:
+            item = required_game(db, game_id)
+        package_id = item["content_id"]
+        if not playstation_url(package_id) or not playstation_url(choice.product_id):
+            raise HTTPException(422, "Некорректный Content ID")
+        try:
+            with httpx.Client(timeout=httpx.Timeout(12, connect=5), follow_redirects=False) as client:
+                _, options = find_store_matches(client, item["title"], package_id)
+                if choice.product_id not in {option["id"] for option in options}:
+                    raise HTTPException(409, "Вариант устарел. Повтори поиск.")
+                details = playstation_about(client, choice.product_id, platform=store_platform(package_id))
+        except (httpx.HTTPError, KeyError, TypeError, ValueError, AttributeError) as error:
+            raise HTTPException(502, "Не удалось подтвердить карточку в PlayStation Store") from error
+        if not details:
+            raise HTTPException(502, "PlayStation Store не вернул сведения о выбранной игре")
+        with database.connect() as db:
+            if required_game(db, game_id)["content_id"] != package_id:
+                raise HTTPException(409, "Пакет игры изменился. Повтори поиск.")
+            db.execute("INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                       (STORE_PRODUCT_SETTING + package_id, CONFIRMED_STORE_PRODUCT + choice.product_id))
+            db.execute("DELETE FROM store_about WHERE content_id=?", (package_id,))
+            save_store_details(db, package_id, details)
+        return details
 
     @app.get("/api/games/{game_id}/store-dlc")
     def game_store_dlc(game_id: int):
@@ -320,9 +356,11 @@ def create_app(data_directory=None, frontend_directory=None, app_updater=None):
                 candidates = artwork.store_lookup(
                     client, game["title"], content_id,
                     lambda client, product: playstation_dlc(client, product, platform=store_platform(content_id)),
-                    allow_cross_platform=True, is_usable=bool,
+                    allow_cross_platform=True, same_title_for_dlc=True,
                 )
             return link_local_dlc(candidates or [], content_id, game["local_packages"])
+        except StoreMatchRequired as error:
+            raise HTTPException(409, str(error)) from error
         except (httpx.HTTPError, KeyError, TypeError, ValueError, AttributeError, ImportError) as error:
             raise HTTPException(502, "Не удалось загрузить дополнения из PlayStation Store") from error
 

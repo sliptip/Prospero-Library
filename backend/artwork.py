@@ -21,10 +21,11 @@ ART_NAME = re.compile(r"[a-f0-9]{64}\.(?:webp|png|jpg)")
 PS_STORE_HOST = "image.api.playstation.com"
 PS_STORE_SOURCE = "PlayStation Store"
 STORE_PRODUCT_SETTING = "store_product:"
+CONFIRMED_STORE_PRODUCT = "confirmed:"
+STORE_FULL_GAME_TYPES = {"FULL_GAME", "GAME_BUNDLE"}
+STORE_FRIENDS_PASS = re.compile(r"(?:^| )friends pass$")
 PS_STORE_PRODUCT = re.compile(r"[A-Z]{2}[0-9]{4}-(?:PPSA|CUSA)[0-9]{5}_00-[A-Z0-9]{16}")
 STORE_PRODUCT_ALIASES = {
-    "EP0403-PPSA03055_00-0000000000000000": "EP0403-PPSA03055_00-8262565741901804",
-    "UP0006-PPSA02342_00-NUTSNA0000000000": "UP0006-PPSA02342_00-ITTAKESTWORETAIL",
     "UP2045-CUSA27069_00-NSTW000000000000": "UP2045-PPSA03332_00-6824837102800807",
 }
 LANGUAGE_PACK = re.compile(
@@ -132,10 +133,21 @@ class PlayStationEditionLinks(HTMLParser):
         self.product = None
         self.text = []
         self.matches = set()
+        self.offer = {}
+        self.concept_id = None
 
     def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        if tag == "body" and (value := attributes.get("data-product-info")):
+            try:
+                offer = json.loads(value)
+                if isinstance(offer, dict):
+                    self.offer = offer
+            except ValueError:
+                pass
+        if tag == "meta" and attributes.get("name") == "conceptId":
+            self.concept_id = attributes.get("content")
         if tag == "a":
-            attributes = dict(attrs)
             url = urlsplit(attributes.get("href") or "")
             product = url.path.rstrip("/").rsplit("/", 1)[-1]
             if (url.scheme == "https" and url.netloc == "store.playstation.com"
@@ -156,10 +168,27 @@ class PlayStationEditionLinks(HTMLParser):
             self.product = None
 
 
-def find_store_product(client, title, content_id):
+class StoreMatchRequired(ValueError):
+    def __init__(self, options, message="Выберите карточку PlayStation Store в разделе «Об игре»"):
+        super().__init__(message)
+        self.options = options
+
+
+def full_store_offer(data, *, product_id=None):
+    name = data.get("name")
+    kind = data.get("storeDisplayClassification") or data.get("productType")
+    product = data.get("id") or data.get("productId")
+    if (isinstance(name, str) and name.strip() and isinstance(product, str) and playstation_url(product)
+            and (product_id is None or product == product_id) and isinstance(kind, str) and kind in STORE_FULL_GAME_TYPES
+            and not STORE_FRIENDS_PASS.search(store_title_label(name))):
+        return {"id": product, "name": name[:256], "platform": store_platform(product)}
+    return None
+
+
+def find_store_matches(client, title, content_id):
     name = store_title_label(title)
     if not name or name == content_id[7:16].lower():
-        return None
+        return None, []
     locale = {"EP": "en-gb", "JP": "ja-jp", "HP": "en-hk"}.get(content_id[:2], "en-us")
     slug = quote(name.replace(" ", "-"), safe="-")
     links = PlayStationEditionLinks(name, content_id)
@@ -169,8 +198,45 @@ def find_store_product(client, title, content_id):
         links.close()
     except (httpx.HTTPError, ValueError) as error:
         logger.info("PlayStation: поиск страницы для %s не удался (%s)", content_id, type(error).__name__)
-        return None
-    return next(iter(links.matches)) if len(links.matches) == 1 else None
+        return None, []
+
+    choices = {}
+    entries = links.offer.get("skus")
+    for entry in [links.offer, *(entries[:20] if isinstance(entries, list) else [])]:
+        if isinstance(entry, dict) and (offer := full_store_offer(entry)) and offer["id"] != content_id:
+            choices[offer["id"]] = offer
+    for product in sorted(links.matches):
+        choices.setdefault(product, {"id": product, "name": title, "platform": store_platform(product)})
+    exact = [product for product in choices if same_store_title(content_id, product)]
+    if len(exact) == 1:
+        return exact[0], list(choices.values())
+
+    concept = links.offer.get("conceptId") or links.concept_id
+    if isinstance(concept, (str, int)) and re.fullmatch(r"[0-9]{1,12}", str(concept)):
+        ref = f"Concept:{concept}"
+        try:
+            props = playstation_props(bounded_get(client, f"https://store.playstation.com/{locale}/concept/{concept}", 3_000_000))
+            default = concept_default_product(props, ref)
+            if str(props.get("conceptId")) == str(concept):
+                for slot in ("game-title", "upsells"):
+                    for key, entry in playstation_cache(props, slot).items():
+                        if key.startswith("Product:") and isinstance(entry, dict) and (
+                            offer := full_store_offer(entry, product_id=key.removeprefix("Product:"))
+                        ):
+                            if offer["id"] != content_id:
+                                choices[offer["id"]] = offer
+                if (default in choices and same_store_title(content_id, default)
+                        and store_title_label(choices[default]["name"]) == name):
+                    return default, list(choices.values())
+        except (httpx.HTTPError, KeyError, TypeError, ValueError, AttributeError):
+            pass
+    exact = [product for product in choices if same_store_title(content_id, product)]
+    if len(exact) == 1:
+        return exact[0], list(choices.values())
+    same_name = [product for product in exact if store_title_label(choices[product]["name"]) == name]
+    if len(same_name) == 1:
+        return same_name[0], list(choices.values())
+    return None, [choices[product] for product in exact or choices][:12]
 
 
 def playstation_props(page, content_id=None):
@@ -192,6 +258,14 @@ def playstation_cache(props, slot):
 def playstation_slot(props, slot, content_id):
     product = playstation_cache(props, slot).get("Product:" + content_id, {})
     return product if product.get("id") == content_id else {}
+
+
+def store_base_game(props, product_id):
+    product = playstation_slot(props, "game-title", product_id)
+    classification = product.get("storeDisplayClassification")
+    name = product.get("name")
+    return ((classification is None or isinstance(classification, str) and classification in STORE_FULL_GAME_TYPES)
+            and not (isinstance(name, str) and STORE_FRIENDS_PASS.search(store_title_label(name))))
 
 
 def playstation_media(props, content_id, title):
@@ -403,7 +477,7 @@ def playstation_dlc(client, content_id, *, platform=None):
         url = playstation_url(content_id, locale)
         try:
             props = playstation_props(bounded_get(client, url, 3_000_000), content_id)
-            if props:
+            if props and store_base_game(props, content_id):
                 source = props, locale
                 candidates = playstation_dlc_candidates(props, content_id, platform=platform)
                 if candidates:
@@ -510,7 +584,8 @@ def playstation_about(client, content_id, *, platform=None):
         url = playstation_url(content_id, locale)
         try:
             props = playstation_props(bounded_get(client, url, 3_000_000), content_id)
-            about = playstation_details(props, content_id, locale, platform=platform)
+            about = (playstation_details(props, content_id, locale, platform=platform)
+                     if store_base_game(props, content_id) else None)
         except httpx.HTTPStatusError as error:
             if not (error.response.is_redirect or error.response.status_code in (404, 410)):
                 failure = error
@@ -661,23 +736,38 @@ class Artwork:
             time.sleep(0.3)
         return result
 
-    def store_lookup(self, client, title, content_id, fetch, *, allow_cross_platform=False, is_usable=None):
+    def store_lookup(self, client, title, content_id, fetch, *, allow_cross_platform=False, same_title_for_dlc=False,
+                     is_usable=None):
         setting = STORE_PRODUCT_SETTING + content_id
         known = STORE_PRODUCT_ALIASES.get(content_id)
         if known and not allow_cross_platform and store_platform(known) != store_platform(content_id):
             known = None
         cached = None
+        confirmed = False
+        other_dlc_edition = False
         if self.database is not None:
             with self.database.connect() as db:
                 row = db.execute("SELECT value FROM settings WHERE key=?", (setting,)).fetchone()
-                if row and (row["value"] == known or same_store_title(content_id, row["value"])):
-                    cached = row["value"]
+            if row:
+                value = row["value"]
+                confirmed = value.startswith(CONFIRMED_STORE_PRODUCT)
+                product = value.removeprefix(CONFIRMED_STORE_PRODUCT)
+                other_dlc_edition = (confirmed and same_title_for_dlc and product != known
+                                     and not same_store_title(content_id, product))
+                if (product == known or same_store_title(content_id, product)
+                        or (confirmed and not same_title_for_dlc and playstation_url(product)
+                            and (allow_cross_platform or store_platform(product) == store_platform(content_id)))):
+                    cached = product
 
         first_choices = dict.fromkeys(product for product in (cached, content_id, known) if product)
 
+        options = []
+
         def products():
             yield from first_choices
-            alternate = find_store_product(client, title, content_id)
+            alternate, choices = find_store_matches(client, title, content_id)
+            if not alternate:
+                options.extend(choices)
             if alternate and alternate not in first_choices:
                 yield alternate
 
@@ -690,7 +780,7 @@ class Artwork:
                     raise
                 failure = error
                 continue
-            except httpx.TimeoutException as error:
+            except (httpx.TimeoutException, httpx.ConnectError) as error:
                 failure = error
                 continue
             if result is None:
@@ -699,7 +789,7 @@ class Artwork:
                 if partial is None:
                     partial = result
                 continue
-            if product not in (cached, content_id) and self.database is not None:
+            if product not in (cached, content_id) and self.database is not None and not (confirmed and cached):
                 with self.database.connect() as db:
                     db.execute("INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                                (setting, product))
@@ -707,6 +797,11 @@ class Artwork:
             return result
         if partial is not None:
             return partial
+        if other_dlc_edition:
+            raise StoreMatchRequired([], "Проверенная карточка PlayStation Store относится к другому изданию. "
+                                          "DLC можно связать с локальным PKG вручную.")
+        if options:
+            raise StoreMatchRequired(options)
         if failure:
             raise failure
         return None
@@ -732,7 +827,7 @@ class Artwork:
             except httpx.TimeoutException as error:
                 failure = error
                 continue
-            if props := playstation_props(page, content_id):
+            if (props := playstation_props(page, content_id)) and store_base_game(props, content_id):
                 found = True
                 if candidates := playstation_media(props, content_id, title):
                     return candidates
@@ -761,6 +856,8 @@ class Artwork:
                         issues.append(f"{label} отклонил ключ (HTTP {status})")
                     else:
                         issues.append(f"{label} вернул HTTP {status}")
+                except StoreMatchRequired as error:
+                    issues.append(str(error))
                 except (httpx.HTTPError, KeyError, TypeError, ValueError, AttributeError):
                     issues.append(f"{label} временно недоступен или вернул ошибку")
         return found, issues

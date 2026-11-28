@@ -3,7 +3,7 @@ import type { ChangeEvent, FormEvent, ReactNode } from 'react'
 import { ArrowLeft, Box, Download, ExternalLink, ImagePlus, Info, Pencil, Plus, RefreshCw, Trash2, X } from 'lucide-react'
 import { Cover } from './Library'
 import { api, compatiblePatchText, dateText, dlcLabel, fileLabel, json, languageList, localText, patchArchive, patchCacheNote, patchFirmwareText, patchLabel, russianSupport, sizeText, unknown } from './model'
-import type { ArtCandidate, CustomLocalization, Dlc, Game, GameAbout, LocalPackage, PatchInfo, Platform, StoreDlc } from './model'
+import type { ArtCandidate, CustomLocalization, Dlc, Game, GameAbout, LocalPackage, PatchInfo, Platform, StoreDlc, StoreMatch } from './model'
 
 export function Dialog({ title, close, children, wide = false }: { title: string; close: () => void; children: ReactNode; wide?: boolean }) {
   const ref = useRef<HTMLDialogElement>(null)
@@ -419,16 +419,41 @@ function DiskFile({ label, status, path, details }: {
   </div>
 }
 
-type AboutState = { status: 'loading' } | { status: 'ready'; game: GameAbout | null } | { status: 'error'; message: string }
+type AboutState = { status: 'loading' } | { status: 'ready'; game: GameAbout | null }
+  | { status: 'error'; message: string } | { status: 'choice'; options: StoreMatch[] }
 
-function AboutGameDialog({ about, close, retry }: { about: AboutState; close: () => void; retry: () => void }) {
-  return <Dialog title="Об игре" close={close} wide>
+function AboutGameDialog({ about, close, retry, choose }: {
+  about: AboutState; close: () => void; retry: () => void; choose: (id: string) => Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  async function select(productId: string) {
+    setBusy(true)
+    setError('')
+    try { await choose(productId) }
+    catch (failure) { setError((failure as Error).message) }
+    finally { setBusy(false) }
+  }
+  return <Dialog title="Об игре" close={() => { if (!busy) close() }} wide>
     <div className="dialog-body about-game-body">
       {about.status === 'loading' && <p className="muted" role="status">Загружаю описание…</p>}
       {about.status === 'error' && <div className="section-heading">
         <p className="muted" role="status">{about.message}</p>
         <button className="text-button" onClick={retry}>Повторить</button>
       </div>}
+      {about.status === 'choice' && <>
+        <p className="muted">Выбери карточку PlayStation Store для этой игры.</p>
+        <ul className="store-dlc-list" aria-label="Карточки PlayStation Store">
+          {about.options.map(option => <li key={option.id}>
+            <div><strong>{option.name}</strong><p>{option.platform} · {option.id}</p></div>
+            <button type="button" className="text-button" disabled={busy}
+              aria-label={'Выбрать ' + option.name + ' ' + option.id}
+              onClick={() => void select(option.id)}>Выбрать</button>
+          </li>)}
+        </ul>
+        {busy && <p className="muted" role="status">Проверяю карточку…</p>}
+        {error && <p className="error" role="alert">{error}</p>}
+      </>}
       {about.status === 'ready' && <>
         {about.game?.description ? <>
           {about.game.language === 'en' && <p className="muted about-game-language">Описание на английском</p>}
@@ -487,8 +512,12 @@ export function GamePage({ game, back, edit, art, updates, updating, removed, on
     }
     const request = new AbortController()
     setAbout({ status: 'loading' })
-    void api<GameAbout | null>(`/games/${id}/about`, { signal: request.signal }).then(data => {
+    void api<GameAbout | { match_options: StoreMatch[] } | null>(`/games/${id}/about`, { signal: request.signal }).then(data => {
       if (request.signal.aborted) return
+      if (data && 'match_options' in data) {
+        setAbout({ status: 'choice', options: data.match_options })
+        return
+      }
       if (data) onStoreDetails(id, contentId, data)
       setAbout({ status: 'ready', game: data })
     }).catch(error => {
@@ -496,6 +525,13 @@ export function GamePage({ game, back, edit, art, updates, updating, removed, on
     })
     return () => request.abort()
   }, [game.id, game.content_id, aboutAttempt, onStoreDetails])
+
+  async function chooseStoreProduct(productId: string) {
+    if (!game.content_id) return
+    const details = await api<GameAbout>(`/games/${game.id}/store-product`, json('PUT', { product_id: productId }))
+    onStoreDetails(game.id, game.content_id, details)
+    setAbout({ status: 'ready', game: details })
+  }
 
   async function removeGame() {
     setBusy(true)
@@ -537,7 +573,8 @@ export function GamePage({ game, back, edit, art, updates, updating, removed, on
         </div>
       </div>
     </section>
-    {showAbout && <AboutGameDialog about={about} close={() => setShowAbout(false)} retry={() => setAboutAttempt(value => value + 1)} />}
+    {showAbout && <AboutGameDialog about={about} close={() => setShowAbout(false)}
+      retry={() => setAboutAttempt(value => value + 1)} choose={chooseStoreProduct} />}
     <div className="detail-grid">
       <section className="panel">
         <h2>Игра в коллекции</h2>

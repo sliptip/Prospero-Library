@@ -25,6 +25,7 @@ export function App() {
   const [health, setHealth] = useState<AppHealth | null>(null)
   const [appUpdate, setAppUpdate] = useState<'checking' | 'restarting' | DownloadProgress | null>(null)
   const [hideRecent, setHideRecent] = useState(false)
+  const [hasFolders, setHasFolders] = useState<boolean | null>(null)
   const [query, setQuery] = useState('')
   const [job, setJob] = useState<Job | null>(null)
   const [jobOpen, setJobOpen] = useState(new URLSearchParams(window.location.search).has('job'))
@@ -39,7 +40,10 @@ export function App() {
   const refresh = useCallback(async () => {
     const [items, settings] = await Promise.all([api<Game[]>('/games'), api<Settings>('/settings').catch(() => null)])
     setGames(items)
-    if (settings) setHideRecent(settings.hide_recent)
+    if (settings) {
+      setHideRecent(settings.hide_recent)
+      setHasFolders(settings.roots.length > 0)
+    }
     setReady(true)
   }, [])
   const saveStoreDetails = useCallback((id: number, contentId: string, details: GameAbout) => {
@@ -113,6 +117,15 @@ export function App() {
       openJob()
     } catch (failure) { showError(failure) }
     finally { setStarting(false) }
+  }
+
+  function addGames() {
+    if (hasFolders === false) {
+      navigate('/settings', true)
+      setNotice('Добавь папки коллекции, чтобы найти игры')
+      return
+    }
+    void start('/scan', { force: false })
   }
 
   const detail = /^\/games\/(\d+)$/.exec(route)
@@ -223,8 +236,10 @@ export function App() {
         </label>
         <div className="top-actions">
           {job && <button className={'icon-button job-button ' + (active(job) ? 'working' : '')} aria-label="Ход операции" title="Ход операции" onClick={openJob}><Activity size={19} /></button>}
-          <button className="button outlined top-scan" aria-label="Сканировать" title="Сканировать коллекцию" disabled={updating} onClick={() => void start('/scan', { force: false })}><ScanLine size={18} /> <span>Сканировать</span></button>
-          <button className="button primary" aria-label="Добавить игру" title="Добавить игру" onClick={() => setMode('new')}><Plus size={19} /> <span>Добавить игру</span></button>
+          <button className="button primary top-scan" aria-label="Добавить игры" title="Добавить игры из папок коллекции"
+            disabled={!ready || updating} onClick={addGames}><ScanLine size={18} /> <span>Добавить игры</span></button>
+          <button className="icon-button manual-add" aria-label="Добавить вручную" title="Добавить вручную"
+            onClick={() => setMode('new')}><Plus size={17} /></button>
         </div>
       </header>
       <main className="content">
@@ -234,7 +249,7 @@ export function App() {
           <button className="icon-button" aria-label="Закрыть уведомление" onClick={() => setError('')}><X size={17} /></button></div>}
         {!ready && !error && <p className="muted" role="status">Загружаю библиотеку…</p>}
         {ready && home && <Library games={games} hideRecent={hideRecent} query={query}
-          open={game => showGame(game.id)} add={() => setMode('new')} swap={swapGames} />}
+          open={game => showGame(game.id)} scan={addGames} scanning={updating} swap={swapGames} />}
         {ready && current && <GamePage key={current.id} game={current} back={() => navigate('/')} edit={() => setMode('edit')}
           onStoreDetails={saveStoreDetails}
           onManualPatch={saved => setGames(items => items.map(item => item.id === saved.id ? { ...item, patch: saved.patch } : item))}

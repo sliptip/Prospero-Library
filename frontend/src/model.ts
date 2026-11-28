@@ -35,6 +35,7 @@ export type GameAbout = {
   release_date: string | null; players: string | null; url: string;
   localization?: StoreLocalization;
 }
+export type StoreMatch = { id: string; name: string; platform: Platform }
 export type Root = { id: number; path: string; state: 'offline' | 'online' | 'unknown' | 'partial' }
 export type Settings = { cli_path: string; cli_local: boolean; hide_recent: boolean; ps4_firmware: string; ps5_firmware: string; roots: Root[]; providers: Record<string, boolean> }
 export type Job = {

@@ -79,6 +79,9 @@ def run(screenshots, browser_executable):
             expect(page.locator(".sidebar-version")).to_have_text(re.compile(r"^v\d+\.\d+\.\d+$"))
             expect(page.get_by_role("button", name="Открыть карточку")).to_be_visible()
             expect(page.locator(".collection-patch-status")).to_have_count(0)
+            expect(page.locator(".topbar .button.primary")).to_have_text("Добавить игры")
+            expect(page.get_by_role("button", name="Добавить вручную")).to_be_visible()
+            expect(page.locator(".add-tile")).to_have_count(0)
             capture(page, screenshots, "Prospero-Library.png")
 
             running_version = page.locator(".sidebar-version span").inner_text().removeprefix("v")
@@ -210,7 +213,10 @@ def run(screenshots, browser_executable):
             page.get_by_role("link", name="Библиотека").click()
             expect(page.get_by_role("button", name="Открыть карточку")).to_be_visible()
 
-            page.get_by_role("button", name="Сканировать", exact=True).click()
+            page.get_by_role("button", name="Добавить игры", exact=True).click()
+            expect(page.get_by_role("heading", name="Папки коллекции")).to_be_visible()
+            assert page.request.post(base + "/api/scan", data={"force": False}).ok
+            page.goto(base + "/?job=1", wait_until="networkidle")
             report = page.get_by_role("dialog", name="Сканирование коллекции")
             expect(report.get_by_text("Укажите папки коллекции в настройках")).to_be_visible()
             report.get_by_role("button", name="Журнал", exact=True).click()
@@ -233,6 +239,7 @@ def run(screenshots, browser_executable):
             expect(journal.get_by_role("textbox", name="Записи журнала")).to_have_count(0)
             journal.get_by_role("button", name="Закрыть").click()
             report.get_by_role("button", name="Закрыть", exact=True).last.click()
+            page.goto(base, wait_until="networkidle")
 
             for width, height in [(768, 1024), (390, 844)]:
                 compact = browser.new_page(viewport={"width": width, "height": height}, has_touch=True)
@@ -311,6 +318,26 @@ def run(screenshots, browser_executable):
             expect(description).to_be_visible()
             page.keyboard.press("Escape")
             page.set_viewport_size({"width": 1440, "height": 1000})
+            lookup = browser.new_page()
+            store_id = "JP0101-PPSA35399_00-CVBCAPP000000000"
+            lookup.route("**/api/games/1/about", lambda route: route.fulfill(json={"match_options": [
+                {"id": store_id, "name": "Castlevania Standard Edition", "platform": "PS5"},
+            ]}))
+
+            def choose_store(route):
+                assert route.request.post_data_json == {"product_id": store_id}
+                route.fulfill(json={"description": "Описание выбранной карточки.", "language": "ru", "publisher": "KONAMI",
+                                    "genres": [], "release_date": None, "players": None,
+                                    "url": "https://store.playstation.com/ru-ua/product/" + store_id})
+
+            lookup.route("**/api/games/1/store-product", choose_store)
+            lookup.goto(base + "/games/1", wait_until="networkidle")
+            lookup.get_by_role("button", name="Об игре").click()
+            choice = lookup.get_by_role("dialog", name="Об игре")
+            expect(choice.get_by_text("Castlevania Standard Edition")).to_be_visible()
+            choice.get_by_role("button", name=re.compile("^Выбрать Castlevania")).click()
+            expect(choice.get_by_text("Описание выбранной карточки.")).to_be_visible()
+            lookup.close()
             stamp = "2026-11-25T12:00:00+00:00"
             with sqlite3.connect(directory / "data" / "library.db") as db:
                 db.execute("INSERT INTO builds (game_id,identity,version,firmware,size_bytes) VALUES (1,'test-pkg','01.000.000','13.40',4043482656)")
@@ -438,6 +465,10 @@ def run(screenshots, browser_executable):
             for path in paths:
                 expect(page.get_by_text(path, exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Сканировать все")).to_be_enabled()
+            with page.expect_response(lambda response: response.url.endswith("/api/scan") and response.status == 202):
+                page.get_by_role("button", name="Добавить игры", exact=True).click()
+            expect(report.get_by_role("status")).to_contain_text(re.compile("Завершено|Не удалось завершить"))
+            report.get_by_role("button", name="Закрыть", exact=True).last.click()
             page.get_by_role("button", name="Создать копию").click()
             expect(page.get_by_text("Резервная копия создана")).to_be_visible()
             with page.expect_response(lambda response: response.url.endswith("/api/backups") and response.status == 201) as created:
@@ -455,7 +486,7 @@ def run(screenshots, browser_executable):
             expect(remove_backup).to_have_count(0)
             assert not (directory / "data" / "backups" / disposable).exists()
 
-            page.get_by_role("button", name="Добавить игру", exact=True).first.click()
+            page.get_by_role("button", name="Добавить вручную", exact=True).click()
             new_editor = page.get_by_role("dialog", name="Добавить игру")
             new_editor.get_by_role("button", name="Добавить DLC", exact=True).click()
             expect(new_editor.get_by_role("textbox", name="Название DLC")).to_be_focused()

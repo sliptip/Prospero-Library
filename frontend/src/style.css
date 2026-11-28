@@ -89,6 +89,7 @@ a { text-decoration: none; }
 kbd { color: #aba8a4; flex-shrink: 0; background: #292a2c; border: 1px solid #424143; border-radius: 4px; padding: 2px 5px; font: 10px var(--mono); }
 .top-actions, .section-tools, .button-row { display: flex; align-items: center; gap: 9px; }
 .top-actions .button { flex-shrink: 0; }
+.top-actions .manual-add { border: 1px solid #36373a; flex-shrink: 0; }
 .button {
   display: inline-flex; align-items: center; justify-content: center; gap: 8px;
   height: 41px; padding: 0 14px; border: 1px solid transparent; border-radius: 8px;
@@ -201,12 +202,6 @@ kbd { color: #aba8a4; flex-shrink: 0; background: #292a2c; border: 1px solid #42
 .tile-text > span { display: block; color: var(--muted); font-size: 12px; margin-top: 4px; }
 .tile-text .tile-meta { display: flex; gap: 8px; flex-wrap: wrap; font: 10px var(--mono); color: #bab3aa; }
 .tile-meta > span + span::before { content: '·'; margin-right: 8px; color: #8e867f; }
-.add-tile {
-  aspect-ratio: 2 / 3; display: flex; gap: 9px; flex-direction: column; align-items: center; justify-content: center;
-  border: 1px dashed #38393c; border-radius: 9px; background: #18191a; color: #aaa6a2; font-size: 12px; font-weight: 740;
-}
-.add-tile svg { color: #b3a38e; }
-.add-tile:hover { color: #fae1c3; background: #28231d; border-color: #93734d; }
 .game-list { display: grid; gap: 7px; }
 .game-item { min-width: 0; }
 .game-item .game-row { width: 100%; }
@@ -417,10 +412,11 @@ kbd { color: #aba8a4; flex-shrink: 0; background: #292a2c; border: 1px solid #42
   .navigation a { width: 37px; height: 34px; }
   .sidebar-version { margin-top: 0; }
   .topbar { height: 58px; padding: 0 12px; gap: 8px; }
-  .searchbox { height: 35px; gap: 7px; padding: 0 8px; width: auto; flex: 1; }
+  .searchbox { height: 35px; gap: 7px; padding: 0 8px; width: auto; min-width: 0; flex: 1; }
   .searchbox input { font-size: 11px; }
-  .searchbox kbd, .top-actions .button span { display: none; }
-  .topbar .button { height: 35px; width: 35px; padding: 0; }
+  .searchbox kbd { display: none; }
+  .topbar .top-scan { height: 35px; gap: 5px; padding: 0 8px; font-size: 11px; }
+  .top-scan svg { width: 15px; }
   .top-actions { gap: 5px; }
   .content { padding: 21px 12px 35px; }
   .page-intro { margin-bottom: 17px; }

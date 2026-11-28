@@ -1,4 +1,5 @@
 import hashlib
+import html
 import io
 import json
 import os
@@ -810,6 +811,15 @@ class LocalCatalogTest(unittest.TestCase):
         cover = "https://image.api.playstation.com/vulcan/recovered-cover.jpg"
         for title, platform, title_id, package_id, store_id, languages, status in cases:
             with self.subTest(title=title):
+                known = package_id in artwork.STORE_PRODUCT_ALIASES
+                locale = artwork.playstation_locales(package_id)[1]
+                marketing = f"https://www.playstation.com/{locale}/games/{title.lower().replace(' ', '-')}/"
+                offer = html.escape(json.dumps({
+                    "productId": store_id, "name": title,
+                    "productType": "GAME_BUNDLE" if title == "It Takes Two" else "FULL_GAME",
+                }), quote=True)
+                if title in ("It Takes Two", "TUNIC"):
+                    self.assertFalse(known)
                 with sqlite3.connect(self.data / "library.db") as db:
                     db.execute("UPDATE games SET title=?,platform=?,title_id=?,cover=NULL,background=NULL",
                                (title, platform, title_id))
@@ -833,6 +843,8 @@ class LocalCatalogTest(unittest.TestCase):
 
                 def respond(request):
                     requests.append(str(request.url))
+                    if str(request.url) == marketing:
+                        return httpx.Response(200, text=f'<body data-product-info="{offer}"></body>')
                     if request.url.path.endswith(package_id):
                         if request.url.path.startswith("/ru-ua/"):
                             raise httpx.ReadTimeout("Temporary Store timeout", request=request)
@@ -854,8 +866,9 @@ class LocalCatalogTest(unittest.TestCase):
                     self.assertEqual(response.json()["description"], "Store description")
                     self.assertEqual(response.json()["localization"], languages)
                     self.assertEqual(requests, [
-                        artwork.playstation_url(product_id, locale)
-                        for product_id in (package_id, store_id) for locale in artwork.playstation_locales(product_id)
+                        *(artwork.playstation_url(package_id, region) for region in artwork.playstation_locales(package_id)),
+                        *([] if known else [marketing]),
+                        *(artwork.playstation_url(store_id, region) for region in artwork.playstation_locales(store_id)),
                     ])
                     requests.clear()
                     self.assertEqual(self.client.get("/api/games/1/about").json(), response.json())
@@ -867,6 +880,88 @@ class LocalCatalogTest(unittest.TestCase):
                                                 for locale in artwork.playstation_locales(store_id)])
                 game = self.initial()
                 self.assertEqual((game["platform"], game["title_id"], game["content_id"]), (platform, title_id, package_id))
+
+    def test_store_choice_is_shared_and_never_updates_the_local_package_identity(self):
+        package = "EP0403-PPSA03055_00-0000000000000000"
+        product = "EP0403-PPSA03055_00-8262565741901804"
+        second = "EP0403-PPSA03055_00-8262565741901805"
+        demo = "EP0403-PPSA03055_00-8262565741901806"
+        friends_pass = "EP0403-PPSA03055_00-8262565741901807"
+        other_platform = "EP0403-CUSA00277_00-8262565741901808"
+        marketing = "https://www.playstation.com/en-gb/games/tunic/"
+        concept_url = "https://store.playstation.com/en-gb/concept/10002475"
+        cover = "https://image.api.playstation.com/vulcan/tunic-cover.jpg"
+        with sqlite3.connect(self.data / "library.db") as db:
+            db.execute("UPDATE games SET title='TUNIC', title_id='PPSA03055' WHERE id=1")
+            db.execute("UPDATE builds SET content_id=? WHERE game_id=1", (package,))
+
+        def page(locale, fields, cache):
+            fragment = {"text": "<script>" + json.dumps({"cache": cache}) + "</script>"}
+            props = {"locale": locale, **fields, "batarangs": {name: fragment for name in ("game-title", "upsells", "info")}}
+            payload = json.dumps({"props": {"pageProps": props}}, ensure_ascii=False).replace("<", r"\u003c")
+            return f'<script id="__NEXT_DATA__">{payload}</script>'
+
+        requests = []
+        default = None
+        active = [
+            {"productId": product, "productType": "FULL_GAME", "name": "TUNIC"},
+            {"productId": second, "productType": "GAME_BUNDLE", "name": "TUNIC"},
+            {"productId": demo, "productType": "DEMO", "name": "TUNIC Demo"},
+            {"productId": friends_pass, "productType": "FULL_GAME", "name": "TUNIC - Friend's Pass PS5™"},
+        ]
+
+        def respond(request):
+            url = str(request.url)
+            requests.append(url)
+            if url == marketing:
+                offer = html.escape(json.dumps({"conceptId": "10002475", "skus": active}), quote=True)
+                return httpx.Response(200, text=f'<body data-product-info="{offer}">')
+            if url == concept_url:
+                root = {"defaultProduct": {"__ref": "Product:" + default}} if default else {}
+                return httpx.Response(200, text=page("en-gb", {"conceptId": "10002475"}, {"Concept:10002475": root}))
+            if request.url.path.endswith(package):
+                return httpx.Response(302, headers={"Location": "/en-gb/error"})
+            if url == artwork.playstation_url(product, "ru-ua") or url == artwork.playstation_url(other_platform, "ru-ua"):
+                selected = url.rsplit("/", 1)[-1]
+                detail = {"id": selected, "storeDisplayClassification": "FULL_GAME",
+                          "descriptions": [{"type": "LONG", "value": "Описание игры на русском языке."}],
+                          "media": [{"role": "MASTER", "type": "IMAGE", "url": cover}]}
+                return httpx.Response(200, text=page("ru-ua", {"productId": selected}, {"Product:" + selected: detail}))
+            if request.url.path.endswith(product):
+                return httpx.Response(404)
+            raise AssertionError(f"Unexpected Store request: {url}")
+
+        client = httpx.Client
+        providers = {"PlayStation Store": True, "IGDB": False, "SteamGridDB": False}
+        with patch.object(artwork.Artwork, "providers", return_value=providers), patch.object(
+            artwork.httpx, "Client", side_effect=lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs),
+        ):
+            about = "/api/games/1/about"
+            choose = "/api/games/1/store-product"
+            self.assertEqual([row["id"] for row in self.client.get(about).json()["match_options"]], [product, second])
+            self.assertEqual(self.client.put(choose, json={"product_id": demo}).status_code, 409)
+            default = product
+            with client(transport=httpx.MockTransport(respond)) as direct:
+                self.assertEqual(artwork.find_store_matches(direct, "TUNIC", package)[0], product)
+            default = None
+            selected = self.client.put(choose, json={"product_id": product})
+            self.assertEqual(selected.status_code, 200, selected.text)
+            self.assertEqual(selected.json()["url"], artwork.playstation_url(product, "ru-ua"))
+            requests.clear()
+            self.assertEqual(self.client.get(about).json(), selected.json())
+            self.assertEqual(requests, [])
+            self.assertEqual(len(self.client.post("/api/games/1/artwork/search").json()["items"]), 1)
+            self.assertEqual(requests, [artwork.playstation_url(product, "ru-ua")])
+            requests.clear()
+            self.assertEqual(self.client.get("/api/games/1/store-dlc").json(), [])
+            self.assertEqual(requests[0], artwork.playstation_url(product, "ru-ua"))
+            self.assertEqual(self.initial()["content_id"], package)
+
+            active[:] = [{"productId": other_platform, "productType": "FULL_GAME", "name": "TUNIC"}]
+            self.assertEqual(self.client.put(choose, json={"product_id": other_platform}).status_code, 200)
+            requests.clear()
+            self.assertEqual(self.client.get("/api/games/1/store-dlc").status_code, 409)
+            self.assertFalse(any(url.endswith(other_platform) for url in requests))
 
     def test_fih_game_type_and_package_exclusions(self):
         metadata = scanner.parse_metadata(CASTLEVANIA_INFO, Path("Castlevania.pkg"))
