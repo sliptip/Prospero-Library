@@ -804,6 +804,8 @@ class LocalCatalogTest(unittest.TestCase):
              "UP2045-PPSA03332_00-6824837102800807", {"screen": ["ru"], "audio": None}, 302),
             ("It Takes Two", "PS5", "PPSA02342", "UP0006-PPSA02342_00-NUTSNA0000000000",
              "UP0006-PPSA02342_00-ITTAKESTWORETAIL", {"screen": ["en"], "audio": ["en"]}, 302),
+            ("TUNIC", "PS5", "PPSA03055", "EP0403-PPSA03055_00-0000000000000000",
+             "EP0403-PPSA03055_00-8262565741901804", {"screen": ["en"], "audio": ["en"]}, 302),
         ]
         cover = "https://image.api.playstation.com/vulcan/recovered-cover.jpg"
         for title, platform, title_id, package_id, store_id, languages, status in cases:
@@ -837,7 +839,7 @@ class LocalCatalogTest(unittest.TestCase):
                         return httpx.Response(status, headers={"Location": f"/en-us/product/{package_id}"})
                     if str(request.url) == artwork.playstation_url(store_id):
                         return httpx.Response(200, text=f'<script id="__NEXT_DATA__">{page}</script>')
-                    if str(request.url) == artwork.playstation_url(store_id, "ru-ua"):
+                    if request.url.path.endswith(store_id):
                         return httpx.Response(404)
                     raise AssertionError(f"Unexpected Store request: {request.url}")
 
@@ -852,8 +854,8 @@ class LocalCatalogTest(unittest.TestCase):
                     self.assertEqual(response.json()["description"], "Store description")
                     self.assertEqual(response.json()["localization"], languages)
                     self.assertEqual(requests, [
-                        artwork.playstation_url(package_id, "ru-ua"), artwork.playstation_url(package_id),
-                        artwork.playstation_url(store_id, "ru-ua"), artwork.playstation_url(store_id),
+                        artwork.playstation_url(product_id, locale)
+                        for product_id in (package_id, store_id) for locale in artwork.playstation_locales(product_id)
                     ])
                     requests.clear()
                     self.assertEqual(self.client.get("/api/games/1/about").json(), response.json())
@@ -861,9 +863,8 @@ class LocalCatalogTest(unittest.TestCase):
                     found = self.client.post("/api/games/1/artwork/search").json()
                     self.assertEqual(found["issues"], [])
                     self.assertEqual([item["url"] for item in found["items"]], [cover])
-                    self.assertEqual(requests, [
-                        artwork.playstation_url(store_id, "ru-ua"), artwork.playstation_url(store_id),
-                    ])
+                    self.assertEqual(requests, [artwork.playstation_url(store_id, locale)
+                                                for locale in artwork.playstation_locales(store_id)])
                 game = self.initial()
                 self.assertEqual((game["platform"], game["title_id"], game["content_id"]), (platform, title_id, package_id))
 
