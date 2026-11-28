@@ -202,7 +202,7 @@ def set_manual_patch(db, game_id, version, firmware):
 
 def ps4_packages(db, title_id):
     return [dict(row) for row in db.execute(
-        """SELECT x.kind,x.title,x.content_id,x.version,x.firmware,x.size_bytes,x.relpath,
+        """SELECT x.kind,x.title,x.content_id,x.version,x.firmware,x.size_bytes,x.relpath,x.root_id,x.last_path file_path,
                   CASE WHEN x.available AND r.state IN ('online','partial') THEN 'online' ELSE 'offline' END file_state,
                   x.available AS last_seen
            FROM ps4_extras x JOIN roots r ON r.id=x.root_id
@@ -266,10 +266,18 @@ def library(db, game_id=None):
         )]
         file_build = build if build.get("linked") else imported
         game["file_state"] = "online" if file_build.get("online") else "offline" if file_build.get("linked") else "unlinked"
+        location = db.execute(
+            """SELECT f.last_path FROM files f JOIN roots r ON r.id=f.root_id
+               WHERE f.build_id=? ORDER BY (f.available=1 AND r.state IN ('online','partial')) DESC,
+                                        f.seen_at DESC, f.available DESC, f.id DESC LIMIT 1""",
+            (file_build["id"],),
+        ).fetchone() if file_build.get("linked") else None
+        game["file_path"] = location["last_path"] if location else None
         game["local_packages"] = ps4_packages(db, game["title_id"]) if game["platform"] == "PS4" else []
         versions = [game["version"]]
         for item in game["local_packages"]:
             last_seen = item.pop("last_seen")
+            item["missing"] = not last_seen
             if item["kind"] == "patch" and last_seen and file_build.get("last_seen"):
                 versions.append(item["version"])
         game["collection_version"] = max(versions, key=version_key)

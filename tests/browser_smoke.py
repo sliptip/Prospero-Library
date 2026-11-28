@@ -527,27 +527,32 @@ def run(screenshots, browser_executable):
             expect(page.get_by_text("Библиотека восстановлена")).to_be_visible()
             page.get_by_role("link", name="Библиотека").click()
             expect(page.locator(".game-tile")).to_have_count(1)
+            cuphead_path = r"F:\PS4\Приключения и платформеры\Cuphead [CUSA20469] [01.00] [Game].pkg"
+            update_path = r"F:\PS4\Приключения и платформеры\Cuphead [CUSA20469] [01.05] [Update].pkg"
             with sqlite3.connect(directory / "data" / "library.db") as db:
                 db.execute("INSERT INTO games (platform,title_id,title,added_at) VALUES ('PS4','CUSA20469','Cuphead','2026-11-25')")
                 game_id = db.execute("SELECT id FROM games WHERE title_id='CUSA20469'").fetchone()[0]
                 root_id = db.execute("INSERT INTO roots (path,state) VALUES ('PS4 fixtures','online')").lastrowid
                 build_id = db.execute("INSERT INTO builds (game_id,identity,version) VALUES (?,'base-fixture','01.00')",
                                       (game_id,)).lastrowid
-                db.execute("INSERT INTO files (root_id,relpath,size_bytes,mtime,build_id) VALUES (?,'base.pkg',100,0,?)",
-                           (root_id, build_id))
-                db.execute("""INSERT INTO ps4_extras (root_id,relpath,size_bytes,mtime,title_id,kind,title,version)
-                              VALUES (?,'update.pkg',100,0,'CUSA20469','patch','Update','01.05')""", (root_id,))
+                db.execute("""INSERT INTO files (root_id,relpath,size_bytes,mtime,build_id,last_path)
+                              VALUES (?,'base.pkg',100,0,?,?)""", (root_id, build_id, cuphead_path))
+                db.execute("""INSERT INTO ps4_extras (root_id,relpath,size_bytes,mtime,title_id,kind,title,version,last_path)
+                              VALUES (?,'update.pkg',100,0,'CUSA20469','patch','Update','01.05',?)""", (root_id, update_path))
                 db.execute("INSERT INTO checks VALUES (?,'ok','OrbisPatches',?,?,NULL,'01.05')", (game_id, stamp, stamp))
                 db.execute("INSERT INTO patch_history VALUES (?,'01.05','9.60','OrbisPatches',?,NULL)", (game_id, stamp))
                 package_id = "EP8254-CUSA20469_00-CUPHEADDLC000000"
+                bonus_id = "EP8254-CUSA20469_00-CUPHEADBONUS0000"
                 db.execute("""INSERT INTO dlc (game_id,name,description,status,content_id)
                               VALUES (?,'Delicious Last Course','Описание дополнения','included',?)""",
                            (game_id, package_id))
+                db.execute("""INSERT INTO dlc (game_id,name,description,status)
+                              VALUES (?,'Бонус вручную','Моё описание','not_added')""", (game_id,))
                 db.executemany(
                     """INSERT INTO ps4_extras (root_id,relpath,size_bytes,mtime,title_id,kind,title,content_id,available)
                        VALUES (?, ?, 100, 0, 'CUSA20469', 'dlc', 'Extra', ?, ?)""",
-                    [(root_id, "delicious.pkg", package_id, 1), (root_id, "bonus.pkg", None, 1),
-                     (root_id, "removed.pkg", None, 0)],
+                    [(root_id, "delicious.pkg", package_id, 1), (root_id, "bonus.pkg", bonus_id, 1),
+                     (root_id, "removed.pkg", bonus_id, 0)],
                 )
             page.reload(wait_until="networkidle")
             cuphead = page.locator(".game-tile").filter(has_text="Cuphead")
@@ -562,6 +567,36 @@ def run(screenshots, browser_executable):
             filename = expansion_row.locator(".package-file")
             expect(filename).to_contain_text("delicious.pkg")
             expect(filename).to_have_css("border-top-width", "1px")
+            disk = page.locator(".disk-location")
+            expect(disk.locator(".disk-file").first).to_contain_text("Файл игры")
+            expect(disk.locator(".disk-file").first.locator("code")).to_have_text(cuphead_path)
+            expect(disk.locator(".disk-file").last).to_contain_text("Файл патча · 01.05")
+            expect(disk.locator(".disk-file").last.locator("code")).to_have_text(update_path)
+            page.set_viewport_size({"width": 390, "height": 844})
+            assert disk.evaluate("el => el.scrollWidth <= el.clientWidth")
+            page.set_viewport_size({"width": 1440, "height": 1000})
+            page.get_by_role("button", name="Редактировать").click()
+            editor = page.get_by_role("dialog", name="Редактировать карточку")
+            bindings = editor.get_by_role("combobox", name="Связать с локальным PKG")
+            expect(bindings.last.get_by_role("option", name="delicious.pkg")).to_have_count(0)
+            bindings.last.select_option(label="bonus.pkg")
+            editor.get_by_role("button", name="Сохранить", exact=True).click()
+            rows = page.locator(".dlc-row").filter(has_text="bonus.pkg")
+            expect(rows).to_have_count(1)
+            expect(rows).to_contain_text("Бонус вручную")
+            expect(rows).to_contain_text("Моё описание")
+            expect(rows).to_contain_text("Не добавлено")
+            expect(rows.locator(".package-file").filter(has_text="bonus.pkg").get_by_role("button")).to_have_count(0)
+            old_file = rows.locator(".package-file").filter(has_text="removed.pkg")
+            old_file.get_by_role("button", name="Убрать запись").click()
+            dialog = page.get_by_role("dialog", name="Убрать запись о PKG")
+            dialog.get_by_role("button", name="Отмена").click()
+            expect(old_file).to_be_visible()
+            old_file.get_by_role("button", name="Убрать запись").click()
+            dialog.get_by_role("button", name="Убрать запись").click()
+            expect(old_file).to_have_count(0)
+            expect(rows).to_contain_text("bonus.pkg")
+            expect(rows).to_contain_text("Моё описание")
             with sqlite3.connect(directory / "data" / "library.db") as db:
                 db.execute("UPDATE roots SET state='offline' WHERE id=?", (root_id,))
             page.goto(restarted, wait_until="networkidle")
@@ -576,6 +611,9 @@ def run(screenshots, browser_executable):
             collection_version = page.get_by_text("Версия с патчем в коллекции", exact=True).locator("..")
             expect(collection_version.get_by_text("01.05", exact=True)).to_be_visible()
             expect(page.get_by_text("На диске", exact=True).locator("..")).to_contain_text("Файл недоступен")
+            expect(disk.locator(".disk-file").first.locator("code")).to_have_text(cuphead_path)
+            expect(disk.locator(".disk-file").last).to_contain_text("Файл недоступен")
+            expect(disk.locator(".disk-file").last.locator("code")).to_have_text(update_path)
             assert not errors, errors
     print("Browser smoke passed: desktop/tablet/phone, manual patch, journal, edit, artwork, manual order, restart, backup and restore.")
 

@@ -3,14 +3,14 @@ import sqlite3
 import sys
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 from threading import RLock
 
 BASE = Path(__file__).resolve().parent.parent
 APP_DIRECTORY = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else BASE
 APP_ID = 1347571527
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 LEGACY_DLC_STATUSES = {"configured": "included", "verified": "included", "absent": "not_added"}
 SCHEMA = """
 CREATE TABLE games (
@@ -83,6 +83,11 @@ CREATE TABLE patch_dates (
     date TEXT NOT NULL, PRIMARY KEY (game_id, version, kind)
 );
 """
+PACKAGE_LOCATION_MIGRATIONS = (
+    "ALTER TABLE files ADD COLUMN last_path TEXT",
+    "ALTER TABLE files ADD COLUMN seen_at INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE ps4_extras ADD COLUMN last_path TEXT",
+)
 SCHEMAS = {
     1: SCHEMA,
     2: SCHEMA + STORE_ABOUT_SCHEMA,
@@ -91,6 +96,7 @@ SCHEMAS = {
 SCHEMAS[4] = SCHEMAS[3] + PS4_EXTRA_SCHEMA + PS4_EXTRA_INDEX
 SCHEMAS[5] = SCHEMAS[4]
 SCHEMAS[6] = SCHEMAS[5] + PATCH_DATES_SCHEMA
+SCHEMAS[7] = SCHEMAS[6] + ";\n".join(PACKAGE_LOCATION_MIGRATIONS) + ";"
 
 
 def now():
@@ -124,6 +130,16 @@ def upgrade(db, version, before_migration=None):
                        [(current, old) for old, current in LEGACY_DLC_STATUSES.items()])
     if version < 6:
         db.execute(PATCH_DATES_SCHEMA)
+    if version < 7:
+        for statement in PACKAGE_LOCATION_MIGRATIONS:
+            db.execute(statement)
+        for table in ("files", "ps4_extras"):
+            rows = db.execute(f"SELECT p.root_id,r.path,p.relpath FROM {table} p JOIN roots r ON r.id=p.root_id")
+            locations = []
+            for root_id, root, relative in rows:
+                folder = PureWindowsPath(root) if PureWindowsPath(root).drive else Path(root)
+                locations.append((str(folder / relative), root_id, relative))
+            db.executemany(f"UPDATE {table} SET last_path=? WHERE root_id=? AND relpath=?", locations)
     db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 

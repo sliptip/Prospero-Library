@@ -49,6 +49,12 @@ export function GameEditor({ game, close, save }: { game?: Game; close: () => vo
   }
   const [fields, setFields] = useState(savedFields)
   const [dlc, setDlc] = useState<Dlc[]>(game?.dlc || [])
+  const localDlcFiles = new Map<string, LocalPackage>()
+  for (const file of game?.local_packages || []) {
+    if (file.kind !== 'dlc' || !file.content_id) continue
+    const known = localDlcFiles.get(file.content_id)
+    if (!known || (known.file_state === 'offline' && file.file_state === 'online')) localDlcFiles.set(file.content_id, file)
+  }
   const newDlcName = useRef<HTMLInputElement>(null)
   const focusNewDlc = useRef(false)
   const [storeDlc, setStoreDlc] = useState<StoreDlc[] | null>(null)
@@ -224,6 +230,17 @@ export function GameEditor({ game, close, save }: { game?: Game; close: () => vo
               onClick={() => setDlc(dlc.filter((_, i) => i !== index))}><X size={18} /></button>
             <label className="field span-two">Описание<textarea rows={2} value={item.description || ''}
               onChange={event => setDlc(dlc.map((other, i) => i === index ? { ...other, description: event.target.value } : other))} /></label>
+            {localDlcFiles.size > 0 && <label className="field span-two">Связать с локальным PKG
+              <select value={item.content_id || ''} disabled={busy || !!addingDlc} onChange={event => {
+                const contentId = event.target.value || null
+                setDlc(items => items.map((row, i) => i === index ? { ...row, content_id: contentId } : row))
+              }}>
+                <option value="">Без привязки</option>
+                {item.content_id && !localDlcFiles.has(item.content_id) && <option value={item.content_id}>Текущая привязка</option>}
+                {[...localDlcFiles].filter(([id]) => id === item.content_id || !dlc.some(row => row.content_id === id))
+                  .map(([id, file]) => <option key={id} value={id}>{file.relpath.split('/').at(-1)}</option>)}
+              </select>
+            </label>}
           </div>)}
           <div className="button-row dlc-actions">
             {game?.content_id && <button className="button outlined compact" type="button"
@@ -350,11 +367,56 @@ function ManualPatchDialog({ game, close, saved }: { game: Game; close: () => vo
   </Dialog>
 }
 
-function PackageFile({ item }: { item: LocalPackage }) {
+function PackageFile({ item, forget }: { item: LocalPackage; forget?: () => void }) {
   return <p className="package-file" title={item.relpath}>
     <span>{item.relpath.split('/').at(-1)}</span>
     <span>{sizeText(item.size_bytes)} · {fileLabel[item.file_state]}</span>
+    {forget && <button type="button" className="text-button" onClick={forget}>Убрать запись</button>}
   </p>
+}
+
+function ForgetDlcDialog({ game, item, close, saved }: {
+  game: Game; item: LocalPackage; close: () => void; saved: (game: Game) => void;
+}) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const cancel = () => { if (!busy) close() }
+
+  async function forget() {
+    setBusy(true)
+    setError('')
+    try {
+      const updated = await api<Game>(`/games/${game.id}/local-dlc`, json('DELETE', { root_id: item.root_id, relpath: item.relpath }))
+      saved(updated)
+      close()
+    } catch (failure) {
+      setError((failure as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return <Dialog title="Убрать запись о PKG" close={cancel}>
+    <div className="dialog-body">
+      <p className="notes">{item.file_path || item.relpath}</p>
+      <p className="muted">Из каталога будет убрана только запись об этом пути.</p>
+      {error && <p className="error" role="alert">{error}</p>}
+    </div>
+    <div className="dialog-footer">
+      <button className="button outlined" onClick={cancel} disabled={busy}>Отмена</button>
+      <button className="button primary" onClick={() => void forget()} disabled={busy}>Убрать запись</button>
+    </div>
+  </Dialog>
+}
+
+function DiskFile({ label, status, path, details }: {
+  label?: string; status: Game['file_state']; path: string | null; details?: string;
+}) {
+  return <div className="disk-file">
+    {label && <strong>{label}</strong>}
+    <span>{fileLabel[status]}{details && ' · ' + details}</span>
+    {path && <code>{path}</code>}
+  </div>
 }
 
 type AboutState = { status: 'loading' } | { status: 'ready'; game: GameAbout | null } | { status: 'error'; message: string }
@@ -380,13 +442,15 @@ function AboutGameDialog({ about, close, retry }: { about: AboutState; close: ()
   </Dialog>
 }
 
-export function GamePage({ game, back, edit, art, updates, updating, removed, onStoreDetails, onManualPatch }: {
+export function GamePage({ game, back, edit, art, updates, updating, removed, onStoreDetails, onManualPatch, onLocalDlc }: {
   game: Game; back: () => void; edit: () => void; art: () => void; updates: () => void; updating: boolean; removed: () => void;
   onStoreDetails: (id: number, contentId: string, details: GameAbout) => void;
   onManualPatch: (game: Game) => void;
+  onLocalDlc: (game: Game) => void;
 }) {
   const [remove, setRemove] = useState(false)
   const [showManualPatch, setShowManualPatch] = useState(false)
+  const [forgetDlc, setForgetDlc] = useState<LocalPackage | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [showAbout, setShowAbout] = useState(false)
@@ -483,8 +547,17 @@ export function GamePage({ game, back, edit, art, updates, updating, removed, on
             <Meta name="Версия с патчем в коллекции" className="mono">{game.collection_version}</Meta>}
           <Meta name="Требуемая прошивка" className="mono">{game.firmware}</Meta>
           <Meta name="Размер">{game.size_bytes != null ? sizeText(game.size_bytes) : unknown}</Meta>
-          <Meta name="На диске">{fileLabel[game.file_state]}</Meta>
           <Meta name="Добавлена">{dateText(game.added_at)}</Meta>
+          <div className="disk-location span-two">
+            <dt>На диске</dt>
+            <dd>
+              <DiskFile label={localPatches.length ? 'Файл игры' : undefined} status={game.file_state} path={game.file_path} />
+              {localPatches.map((item, index) => <DiskFile key={index}
+                label={item.version ? 'Файл патча · ' + item.version : 'Файл патча'}
+                status={item.file_state} path={item.file_path || item.relpath}
+                details={[sizeText(item.size_bytes), item.firmware && 'FW ' + patchFirmwareText(item.firmware)].filter(Boolean).join(' · ')} />)}
+            </dd>
+          </div>
         </dl>
       </section>
       <section className="panel">
@@ -512,20 +585,13 @@ export function GamePage({ game, back, edit, art, updates, updating, removed, on
           </button>
         </div>
       </section>
-      {localPatches.length > 0 && <section className="panel span-two">
-        <h2>Локальные патчи</h2>
-        <div className="dlc-list">{localPatches.map((item, i) => <div className="dlc-row" key={i}>
-          <div className="dlc-icon"><RefreshCw size={17} /></div>
-          <div><strong>{item.version ? 'Версия ' + item.version : 'Версия неизвестна'}</strong><PackageFile item={item} /></div>
-          {item.firmware && <span className="status-pill">FW {patchFirmwareText(item.firmware)}</span>}
-        </div>)}</div>
-      </section>}
       {dlc.length > 0 && <section className="panel span-two">
         <h2>Дополнения <span className="count-badge">{dlc.length}</span></h2>
         <div className="dlc-list">{dlc.map((item, i) => <div className="dlc-row" key={i}>
           <div className="dlc-icon"><Box size={19} /></div>
           <div><strong>{item.title}</strong>{item.description && <p>{item.description}</p>}
-            {item.files.map((file, index) => <PackageFile key={index} item={file} />)}</div>
+            {item.files.map(file => <PackageFile key={file.root_id + ':' + file.relpath} item={file}
+              forget={file.missing ? () => setForgetDlc(file) : undefined} />)}</div>
           {item.label && <span className="status-pill">{item.label}</span>}
         </div>)}</div>
       </section>}
@@ -549,6 +615,7 @@ export function GamePage({ game, back, edit, art, updates, updating, removed, on
       <Trash2 size={15} /> Удалить карточку
     </button>
     {showManualPatch && <ManualPatchDialog game={game} close={() => setShowManualPatch(false)} saved={onManualPatch} />}
+    {forgetDlc && <ForgetDlcDialog game={game} item={forgetDlc} close={() => setForgetDlc(null)} saved={onLocalDlc} />}
     {remove && <Dialog title="Удалить карточку" close={() => { if (!busy) setRemove(false) }}>
       <div className="dialog-body">
         <p className="notes">{game.title}</p>

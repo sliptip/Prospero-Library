@@ -240,7 +240,7 @@ def read_metadata(executable, path, stop):
     raise parse_error or MetadataError("fpkg-cli не смог прочитать PKG")
 
 
-def import_file(db, root_id, relpath, metadata, info):
+def import_file(db, root_id, relpath, path, metadata, info):
     game = db.execute("SELECT id,title,overrides FROM games WHERE platform=? AND title_id=?",
                       (metadata["platform"], metadata["title_id"])).fetchone()
     if game:
@@ -261,22 +261,22 @@ def import_file(db, root_id, relpath, metadata, info):
          metadata["content_id"], metadata["version_uri"], metadata["sdk"]),
     ).fetchone()[0]
     db.execute(
-        """INSERT INTO files (root_id,relpath,size_bytes,mtime,build_id) VALUES (?,?,?,?,?)
+        """INSERT INTO files (root_id,relpath,size_bytes,mtime,build_id,last_path,seen_at) VALUES (?,?,?,?,?,?,?)
            ON CONFLICT(root_id,relpath) DO UPDATE SET size_bytes=excluded.size_bytes,mtime=excluded.mtime,
-                   build_id=excluded.build_id,available=1""",
-        (root_id, relpath, info.st_size, info.st_mtime_ns, record),
+                   build_id=excluded.build_id,available=1,last_path=excluded.last_path,seen_at=excluded.seen_at""",
+        (root_id, relpath, info.st_size, info.st_mtime_ns, record, str(path), time.time_ns()),
     )
     return ("updated" if game else "added"), game_id, record
 
 
-def import_ps4_extra(db, root_id, relpath, metadata, info):
+def import_ps4_extra(db, root_id, relpath, path, metadata, info):
     db.execute(
-        """INSERT INTO ps4_extras (root_id,relpath,size_bytes,mtime,title_id,kind,title,content_id,version,firmware)
-           VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(root_id,relpath) DO UPDATE SET
+        """INSERT INTO ps4_extras (root_id,relpath,size_bytes,mtime,last_path,title_id,kind,title,content_id,version,firmware)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(root_id,relpath) DO UPDATE SET
                size_bytes=excluded.size_bytes,mtime=excluded.mtime,title_id=excluded.title_id,kind=excluded.kind,
                title=excluded.title,content_id=excluded.content_id,version=excluded.version,
-               firmware=excluded.firmware,available=1""",
-        (root_id, relpath, info.st_size, info.st_mtime_ns,
+               firmware=excluded.firmware,available=1,last_path=excluded.last_path""",
+        (root_id, relpath, info.st_size, info.st_mtime_ns, str(path),
          *(metadata[key] for key in ("title_id", "kind", "title", "content_id", "version", "firmware"))),
     )
 
@@ -379,13 +379,19 @@ def scan_file(database, root_id, base, path, relative, executable, stop, force, 
         raise MetadataError("Пустой файл, копирование или запись ещё не завершены")
     if not force:
         with database.connect() as db:
-            for table in PKG_TABLES:
-                cached = db.execute(
-                    f"UPDATE {table} SET available=1 WHERE root_id=? AND relpath=? AND size_bytes=? AND mtime=?",
-                    (root_id, relative, before.st_size, before.st_mtime_ns),
-                )
-                if cached.rowcount:
-                    return "skipped"
+            match = (root_id, relative, before.st_size, before.st_mtime_ns)
+            if db.execute(
+                """UPDATE files SET available=1,last_path=?,seen_at=?
+                   WHERE root_id=? AND relpath=? AND size_bytes=? AND mtime=?""",
+                (str(path), time.time_ns(), *match),
+            ).rowcount:
+                return "skipped"
+            if db.execute(
+                """UPDATE ps4_extras SET available=1,last_path=?
+                   WHERE root_id=? AND relpath=? AND size_bytes=? AND mtime=?""",
+                (str(path), *match),
+            ).rowcount:
+                return "skipped"
     metadata = read_metadata(executable, path, stop)
     after = path.stat()
     if stop.is_set():
@@ -398,10 +404,10 @@ def scan_file(database, root_id, base, path, relative, executable, stop, force, 
             return "skipped"
         if metadata["kind"] != "base":
             db.execute("DELETE FROM files WHERE root_id=? AND relpath=?", (root_id, relative))
-            import_ps4_extra(db, root_id, relative, metadata, after)
+            import_ps4_extra(db, root_id, relative, path, metadata, after)
             return "updated"
         db.execute("DELETE FROM ps4_extras WHERE root_id=? AND relpath=?", (root_id, relative))
-        result, game_id, build_id = import_file(db, root_id, relative, metadata, after)
+        result, game_id, build_id = import_file(db, root_id, relative, path, metadata, after)
     if result == "added":
         on_added(game_id)
     if not stop.is_set():

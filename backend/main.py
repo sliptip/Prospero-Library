@@ -73,6 +73,11 @@ class GameSwap(BaseModel):
     target_id: int = Field(gt=0)
 
 
+class LocalDlcInput(BaseModel):
+    root_id: int = Field(gt=0)
+    relpath: str = Field(min_length=1, max_length=32767)
+
+
 def create_app(data_directory=None, frontend_directory=None, app_updater=None):
     load_dotenv(APP_DIRECTORY / ".env")
     database = Database(data_directory if data_directory is not None else app_data_directory())
@@ -357,6 +362,23 @@ def create_app(data_directory=None, frontend_directory=None, app_updater=None):
             if not db.execute("SELECT 1 FROM games WHERE id=?", (game_id,)).fetchone():
                 raise HTTPException(404, "Игра не найдена")
             catalog.set_manual_patch(db, game_id, item.version, item.firmware)
+            return required_game(db, game_id)
+
+    @app.delete("/api/games/{game_id}/local-dlc")
+    def forget_local_dlc(game_id: int, item: LocalDlcInput):
+        with jobs.lock, database.connect() as db:
+            if jobs.active:
+                raise HTTPException(409, "Дождитесь завершения текущей операции")
+            package = db.execute(
+                """SELECT x.available FROM ps4_extras x JOIN games g ON g.title_id=x.title_id AND g.platform='PS4'
+                   WHERE g.id=? AND x.root_id=? AND x.relpath=? AND x.kind='dlc'""",
+                (game_id, item.root_id, item.relpath),
+            ).fetchone()
+            if package is None:
+                raise HTTPException(404, "Запись PKG не найдена")
+            if package["available"]:
+                raise HTTPException(409, "Запись можно убрать после сканирования, которое подтвердило отсутствие PKG")
+            db.execute("DELETE FROM ps4_extras WHERE root_id=? AND relpath=?", (item.root_id, item.relpath))
             return required_game(db, game_id)
 
     @app.delete("/api/games/{game_id}")

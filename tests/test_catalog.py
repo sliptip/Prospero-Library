@@ -39,6 +39,12 @@ def game_body(game, **changes):
     return {**{key: value for key, value in game.items() if key in fields}, **changes}
 
 
+def drop_package_locations(db):
+    db.execute("ALTER TABLE files DROP COLUMN last_path")
+    db.execute("ALTER TABLE files DROP COLUMN seen_at")
+    db.execute("ALTER TABLE ps4_extras DROP COLUMN last_path")
+
+
 class PortableDataTest(unittest.TestCase):
     def test_default_data_moves_with_the_program_folder(self):
         with TemporaryDirectory() as temporary, patch.dict(os.environ, {"PROSPERO_DATA": "", "PROSPERO_EMPTY_LIBRARY": "0"}):
@@ -503,6 +509,7 @@ class LocalCatalogTest(unittest.TestCase):
         file = older / "library.db"
         with sqlite3.connect(self.data / "library.db") as current, sqlite3.connect(file) as legacy:
             current.backup(legacy)
+            drop_package_locations(legacy)
             legacy.execute("DROP TABLE patch_dates")
             legacy.execute("DROP TABLE ps4_extras")
             legacy.execute("DROP TABLE custom_localizations")
@@ -527,6 +534,7 @@ class LocalCatalogTest(unittest.TestCase):
         content_id = self.initial()["content_id"]
         cached = {"language": "ru", "description": "Описание в старой базе"}
         with sqlite3.connect(self.data / "library.db") as db:
+            drop_package_locations(db)
             db.execute("DROP TABLE patch_dates")
             db.execute("DROP TABLE ps4_extras")
             db.execute("DROP TABLE custom_localizations")
@@ -542,6 +550,7 @@ class LocalCatalogTest(unittest.TestCase):
         legacy = self.root / "previous.db"
         with sqlite3.connect(self.data / "library.db") as current, sqlite3.connect(legacy) as old:
             current.backup(old)
+            drop_package_locations(old)
             old.execute("DROP TABLE patch_dates")
             old.execute("DROP TABLE ps4_extras")
             old.execute("PRAGMA user_version=3")
@@ -561,6 +570,7 @@ class LocalCatalogTest(unittest.TestCase):
             (1, "Исключённое", None, "absent", "ABSENT-ID"),
         ]
         with sqlite3.connect(file) as old:
+            drop_package_locations(old)
             old.execute("DROP TABLE patch_dates")
             old.execute("DELETE FROM dlc")
             old.executemany("INSERT INTO dlc (game_id,name,description,status,content_id) VALUES (?,?,?,?,?)", rows)
@@ -1036,7 +1046,7 @@ class LocalCatalogTest(unittest.TestCase):
 
         def mock_cli(_exe, arguments, **_):
             verb, target, *_ = arguments
-            if target == base and verb == "pkg-info":
+            if target.name == base.name and verb == "pkg-info":
                 return 0, CASTLEVANIA_INFO.replace("01.000.000", "01.001.000")
             if target == ps4 and verb == "ps4-info":
                 return 0, "TITLE_ID = CUSA12345\nTITLE: Ёж\nCATEGORY: gd\nAPP_VER: 01.00\nSYSTEM_VER: 0x09000000"
@@ -1058,6 +1068,7 @@ class LocalCatalogTest(unittest.TestCase):
             self.assertEqual(card["cover_source"], "PlayStation Store")
             self.assertEqual(card["version"], "01.001.000")
             self.assertEqual(card["file_state"], "online")
+            self.assertEqual(card["file_path"], str(base))
             journal = self.client.get("/api/logs").json()["text"]
             self.assertIn("fpkg-cli pkg-info: код 0, PPSA35399 01.001.000", journal)
             self.assertIn("packagetype='FIH Debug'", journal)
@@ -1098,11 +1109,25 @@ class LocalCatalogTest(unittest.TestCase):
             folder.rename(moved)
             self.wait_job(self.client.post("/api/scan", json={}))
             self.assertEqual(self.initial()["file_state"], "offline")
+            self.assertEqual(self.initial()["file_path"], str(base))
             self.assertEqual(self.initial()["patch"]["state"], "available")
             self.assertEqual(len(self.client.get("/api/games").json()), 2)
             self.assertEqual(self.client.put(f"/api/roots/{root_id}", json={"path": str(moved)}).status_code, 200)
+            self.assertEqual(self.initial()["file_path"], str(base))
             self.wait_job(self.client.post("/api/scan", json={}))
             self.assertEqual(self.initial()["file_state"], "online")
+            self.assertEqual(self.initial()["file_path"], str(moved / base.name))
+
+            relocated = moved / "Другой каталог"
+            relocated.mkdir()
+            (moved / base.name).rename(relocated / base.name)
+            self.wait_job(self.client.post("/api/scan", json={}))
+            self.assertEqual(self.initial()["file_path"], str(relocated / base.name))
+            self.assertEqual(self.initial()["file_state"], "online")
+            (relocated / base.name).rename(relocated / "hidden.old")
+            self.wait_job(self.client.post("/api/scan", json={}))
+            self.assertEqual(self.initial()["file_path"], str(relocated / base.name))
+            self.assertEqual(self.initial()["file_state"], "offline")
 
     def test_scan_multiple_roots_and_continue_without_removable_disk(self):
         removable = self.root / "Съёмный диск"
@@ -1144,12 +1169,14 @@ class LocalCatalogTest(unittest.TestCase):
             self.assertIn(str(removable), " ".join(second["issues"]))
             games = {game["title_id"]: game for game in self.client.get("/api/games").json()}
             self.assertEqual(games["CUSA10001"]["file_state"], "offline")
+            self.assertEqual(games["CUSA10001"]["file_path"], str(removable / "PS4" / "Games" / "CUSA10001.pkg"))
             self.assertEqual(games["CUSA10003"]["file_state"], "online")
             self.assertEqual(self.client.put(f"/api/roots/{removable_id}", json={"path": str(moved)}).status_code, 200)
             resumed = scan_collection()
             self.assertEqual((resumed["found"], resumed["added"], parse.call_count), (3, 0, 3))
             restored = self.client.get(f"/api/games/{games['CUSA10001']['id']}").json()
             self.assertEqual(restored["file_state"], "online")
+            self.assertEqual(restored["file_path"], str(moved / "PS4" / "Games" / "CUSA10001.pkg"))
 
     def test_scan_ps4_base_patch_and_dlc_in_one_folder(self):
         folder = self.root / "PS4"
@@ -1207,10 +1234,12 @@ class LocalCatalogTest(unittest.TestCase):
             self.assertEqual(game["title"], "Example: Edition")
             self.assertEqual((game["version"], game["collection_version"]), ("01.00", "01.10"))
             self.assertEqual(game["size_bytes"], base.stat().st_size)
+            self.assertEqual(game["file_path"], str(base))
             self.assertEqual([(item["kind"], item["relpath"], item["file_state"]) for item in game["local_packages"]],
                              [("dlc", "02 dlc.pkg", "online"), ("patch", "01 patch.pkg", "online"),
                               ("patch", "05 old update.pkg", "online")])
             self.assertEqual(game["local_packages"][0]["title"], "Bonus: Level")
+            self.assertEqual(game["local_packages"][1]["file_path"], str(folder / "01 patch.pkg"))
             self.assertEqual(cli.call_count, 7)
             self.assertEqual(scan()["skipped"], 6)
             self.assertEqual(cli.call_count, 8)
@@ -1221,6 +1250,13 @@ class LocalCatalogTest(unittest.TestCase):
             folder.rename(unplugged)
             scan()
             disconnected = self.client.get(url).json()
+            self.assertEqual(disconnected["file_path"], str(base))
+            self.assertEqual(disconnected["local_packages"][1]["file_path"], str(folder / "01 patch.pkg"))
+            dlc_file = disconnected["local_packages"][0]
+            self.assertFalse(dlc_file["missing"])
+            forget_url = url + "/local-dlc"
+            old_dlc = {"root_id": dlc_file["root_id"], "relpath": dlc_file["relpath"]}
+            self.assertEqual(self.client.request("DELETE", forget_url, json=old_dlc).status_code, 409)
             self.assertEqual(disconnected["file_state"], "offline")
             self.assertEqual(disconnected["collection_version"], "01.10")
             self.assertEqual(disconnected["patch"]["state"], "current")
@@ -1252,6 +1288,19 @@ class LocalCatalogTest(unittest.TestCase):
             name = self.client.post("/api/backups").json()["name"]
             self.assertEqual(self.client.post("/api/backups/restore", json={"name": name}).status_code, 200)
             self.assertEqual(self.client.get(url).json()["local_packages"], offline["local_packages"])
+
+            renamed = folder / "New DLC name.pkg"
+            examples[renamed.name] = examples[old_dlc["relpath"]]
+            (folder / old_dlc["relpath"]).rename(renamed)
+            scan()
+            copies = [row for row in self.client.get(url).json()["local_packages"] if row["kind"] == "dlc"]
+            self.assertEqual({item["relpath"]: item["missing"] for item in copies}, {"02 dlc.pkg": True, renamed.name: False})
+            self.assertEqual(self.client.request("DELETE", forget_url, json={**old_dlc, "relpath": renamed.name}).status_code, 409)
+            response = self.client.request("DELETE", forget_url, json=old_dlc)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual([row["relpath"] for row in response.json()["local_packages"] if row["kind"] == "dlc"], [renamed.name])
+            self.assertTrue(renamed.is_file())
+            self.assertEqual(self.client.request("DELETE", forget_url, json=old_dlc).status_code, 404)
 
     def test_patch_versions_and_network_errors(self):
         game = self.initial()
@@ -1370,6 +1419,7 @@ class LocalCatalogTest(unittest.TestCase):
             patches.save_check(db, 1, "ok", "2026-11-27T00:00:00Z", None, "01.001.000", [{
                 "version": "01.001.000", "firmware": "13.60", "size_bytes": None,
             }])
+            drop_package_locations(db)
             db.execute("DROP TABLE patch_dates")
             db.execute("PRAGMA user_version=5")
         with TestClient(create_app(self.data), base_url="http://localhost") as restarted:
@@ -1379,6 +1429,26 @@ class LocalCatalogTest(unittest.TestCase):
         self.assertIsNone(game["patch"]["latest_date"])
         with sqlite3.connect(self.data / "backups" / "library-before-v6.db") as snapshot:
             self.assertEqual(snapshot.execute("PRAGMA user_version").fetchone()[0], 5)
+
+    def test_version_six_migration_keeps_paths_for_offline_windows_packages(self):
+        with sqlite3.connect(self.data / "library.db") as db:
+            root = db.execute("INSERT INTO roots (path,state) VALUES (?,'offline')", (r"F:\Games",)).lastrowid
+            game_id = db.execute("""INSERT INTO games (title,platform,title_id,added_at)
+                                       VALUES ('Path test','PS4','CUSA12345','2026-11-28')""").lastrowid
+            build = db.execute("INSERT INTO builds (game_id,identity,version) VALUES (?,'fixture','01.00')",
+                               (game_id,)).lastrowid
+            db.execute("INSERT INTO files (root_id,relpath,size_bytes,mtime,build_id) VALUES (?,'PS4/Game.pkg',100,0,?)",
+                       (root, build))
+            db.execute("""INSERT INTO ps4_extras (root_id,relpath,size_bytes,mtime,title_id,kind,title,version)
+                          VALUES (?,'PS4/Update.pkg',100,0,'CUSA12345','patch','Update','01.01')""", (root,))
+            drop_package_locations(db)
+            db.execute("PRAGMA user_version=6")
+        with TestClient(create_app(self.data), base_url="http://localhost") as restarted:
+            card = restarted.get(f"/api/games/{game_id}").json()
+            self.assertEqual(card["file_path"], r"F:\Games\PS4\Game.pkg")
+            self.assertEqual(card["file_state"], "offline")
+            self.assertEqual(card["local_packages"][0]["file_path"], r"F:\Games\PS4\Update.pkg")
+            self.assertEqual(card["local_packages"][0]["file_state"], "offline")
 
     def test_manual_patch_survives_failed_checks_and_defers_to_confirmed_versions(self):
         url = "/api/games/1/manual-patch"

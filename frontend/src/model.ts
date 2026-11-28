@@ -4,7 +4,8 @@ export type Dlc = { name: string; description: string | null; content_id: string
 export type StoreDlc = Omit<Dlc, 'status'> & { id: string; kind: 'dlc' | 'edition'; locale: string }
 export type LocalPackage = {
   kind: 'patch' | 'dlc'; title: string; version: string | null; firmware: string | null;
-  size_bytes: number; content_id: string | null; relpath: string; file_state: 'online' | 'offline';
+  size_bytes: number; content_id: string | null; relpath: string; file_path: string | null; file_state: 'online' | 'offline';
+  root_id: number; missing: boolean;
 }
 export type StoreLocalization = { screen: string[] | null; audio: string[] | null }
 export type CustomLocalization = { source: string | null; interface: string | null; subtitles: string | null; audio: string | null }
@@ -25,6 +26,7 @@ export type Game = {
   official_localization: StoreLocalization | null; custom_localizations: CustomLocalization[];
   notes: string | null; manifest_uri: string | null; version_uri: string | null; dlc: Dlc[]; patch: PatchInfo; cover: string | null; background: string | null;
   cover_source: string | null; background_source: string | null; file_state: 'online' | 'offline' | 'unlinked';
+  file_path: string | null;
   package_fields: string[]; package_identity: { platform: Platform; title_id: string } | null; content_id: string | null;
   local_packages: LocalPackage[];
 }
