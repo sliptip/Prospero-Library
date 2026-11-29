@@ -406,13 +406,25 @@ class LocalCatalogTest(unittest.TestCase):
         self.assertEqual(self.initial()["local_packages"][0]["content_id"], local_id)
         self.assertEqual(self.initial()["content_id"], package_id)
 
-    def test_hide_recent_preference_survives_restart_and_settings_edits(self):
-        self.assertFalse(self.client.get("/api/settings").json()["hide_recent"])
+    def test_library_preferences_survive_restart_and_settings_edits(self):
+        initial = self.client.get("/api/settings").json()
+        self.assertFalse(initial["hide_recent"])
+        self.assertEqual(initial["library_title"], "Моя библиотека")
         self.assertTrue(self.client.patch("/api/settings/library", json={"hide_recent": True}).json()["hide_recent"])
+        saved = self.client.patch("/api/settings/library", json={"library_title": "  Моя коллекция PS5  "}).json()
+        self.assertTrue(saved["hide_recent"])
+        self.assertEqual(saved["library_title"], "Моя коллекция PS5")
         self.assertTrue(self.client.put("/api/settings", json={"cli_path": "fpkg-cli"}).json()["hide_recent"])
         with TestClient(create_app(self.data), base_url="http://localhost") as reopened:
-            self.assertTrue(reopened.get("/api/settings").json()["hide_recent"])
-        self.assertFalse(self.client.patch("/api/settings/library", json={"hide_recent": False}).json()["hide_recent"])
+            settings = reopened.get("/api/settings").json()
+            self.assertTrue(settings["hide_recent"])
+            self.assertEqual(settings["library_title"], "Моя коллекция PS5")
+        saved = self.client.patch("/api/settings/library", json={"hide_recent": False}).json()
+        self.assertFalse(saved["hide_recent"])
+        self.assertEqual(saved["library_title"], "Моя коллекция PS5")
+        reset = self.client.patch("/api/settings/library", json={"library_title": " "}).json()
+        self.assertEqual(reset["library_title"], "Моя библиотека")
+        self.assertEqual(self.client.patch("/api/settings/library", json={"library_title": "a" * 81}).status_code, 422)
 
     def test_store_dlc_description_prefers_russian_and_falls_back_to_listing_region(self):
         content_id = "EP0001-PPSA01506_00-DLCEXPANSION0003"
@@ -631,82 +643,91 @@ class LocalCatalogTest(unittest.TestCase):
         self.assertEqual(self.client.post("/api/backups/restore", json={"name": backup}).status_code, 200)
         self.assertEqual(self.client.get(self.initial()["cover"]).content, content)
 
-    def test_artwork_keys_are_saved_privately_and_used_by_providers(self):
+    def test_steamgriddb_key_survives_upgrade_and_stays_private(self):
         path = "/api/settings/artwork"
-        keys = {"IGDB_CLIENT_ID": "test-art-client", "IGDB_CLIENT_SECRET": "test-art-secret",
-                "STEAMGRIDDB_API_KEY": "test-art-grid"}
-        with patch.dict(os.environ, {"IGDB_ACCESS_TOKEN": "older-token"}):
-            response = self.client.patch(path, json=keys)
-            self.assertEqual(response.status_code, 200, response.text)
-            self.assertTrue(response.json()["providers"]["IGDB"])
-            self.assertTrue(response.json()["providers"]["SteamGridDB"])
-            settings = self.client.get("/api/settings").text
-            for value in keys.values():
-                self.assertNotIn(value, response.text)
-                self.assertNotIn(value, settings)
-            rejected = self.client.patch(path, json={"STEAMGRIDDB_API_KEY": "invalid secret"})
-            self.assertEqual(rejected.status_code, 422)
-            self.assertNotIn("invalid secret", rejected.text)
+        keys = self.data / "artwork-keys.json"
+        keys.write_text(json.dumps({
+            "STEAMGRIDDB_API_KEY": "test-art-grid", "IGDB_CLIENT_SECRET": "old-secret",
+        }), encoding="utf-8")
+        settings = self.client.get("/api/settings")
+        self.assertEqual(settings.json()["providers"], {"PlayStation Store": True, "SteamGridDB": True})
+        self.assertNotIn("test-art-grid", settings.text)
+        self.assertNotIn("old-secret", settings.text)
+        rejected = self.client.patch(path, json={"STEAMGRIDDB_API_KEY": "invalid secret"})
+        self.assertEqual(rejected.status_code, 422)
+        self.assertNotIn("invalid secret", rejected.text)
 
-            paths = []
+        def respond(request):
+            self.assertEqual(request.url.host, "www.steamgriddb.com")
+            self.assertEqual(request.headers["Authorization"], "Bearer test-art-grid")
+            return httpx.Response(200, json={"data": []})
 
-            def respond(request):
-                paths.append(request.url.host)
-                if request.url.host == "id.twitch.tv":
-                    self.assertIn(b"client_secret=test-art-secret", request.content)
-                    return httpx.Response(200, json={"access_token": "fresh-token", "expires_in": 3600})
-                if request.url.host == "api.igdb.com":
-                    self.assertEqual(request.headers["Authorization"], "Bearer fresh-token")
-                    self.assertEqual(request.headers["Client-ID"], keys["IGDB_CLIENT_ID"])
-                    return httpx.Response(200, json=[])
-                self.assertEqual(request.headers["Authorization"], "Bearer test-art-grid")
-                return httpx.Response(200, json={"data": []})
-
-            with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-                store = artwork.Artwork(self.data)
-                store.igdb(client, "Cuphead", "PS4")
-                store.steamgrid(client, "Cuphead")
-            self.assertEqual(paths, ["id.twitch.tv", "api.igdb.com", "www.steamgriddb.com"])
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            self.assertEqual(artwork.Artwork(self.data).steamgrid(client, "Cuphead"), ([], []))
+        saved = self.client.patch(path, json={"STEAMGRIDDB_API_KEY": "new-art-grid"})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertNotIn("new-art-grid", saved.text)
+        self.assertEqual(json.loads(keys.read_text(encoding="utf-8")), {"STEAMGRIDDB_API_KEY": "new-art-grid"})
         backup = self.client.post("/api/backups").json()["name"]
         with ZipFile(self.data / "backups" / backup) as archive:
             self.assertNotIn("artwork-keys.json", archive.namelist())
 
-    def test_steamgriddb_cdn2_covers_can_be_previewed_and_saved(self):
+    def test_steamgriddb_covers_and_heroes_can_be_previewed_and_saved(self):
         game = self.client.post("/api/games", json={"title": "Cuphead", "platform": "PS4",
                                                      "title_id": "CUSA20469"}).json()
         endpoint = f"/api/games/{game['id']}/artwork"
         self.client.patch("/api/settings/artwork", json={"STEAMGRIDDB_API_KEY": "fixture-key"})
-        url = "https://cdn2.steamgriddb.com/grid/cuphead.png"
-        image = io.BytesIO()
-        Image.new("RGB", (120, 180), "yellow").save(image, "PNG")
+        cover = "https://cdn2.steamgriddb.com/grid/cuphead.png"
+        hero = "https://cdn.steamgriddb.com/hero/cuphead.png"
+        images = {}
+        for url, dimensions in ((cover, (120, 180)), (hero, (384, 124))):
+            image = io.BytesIO()
+            Image.new("RGB", dimensions, "yellow").save(image, "PNG")
+            images[url] = image.getvalue()
         responses = {
             "/api/v2/search/autocomplete/Cuphead": {"data": [{"id": 15, "name": "Cuphead"}]},
             "/api/v2/grids/game/15": {"data": [
-                {"id": 41, "url": "https://other.example/cover.png"}, {"id": 42, "url": url}
+                {"id": 41, "url": "https://other.example/cover.png"}, {"id": 42, "url": cover}
             ]},
+            "/api/v2/heroes/game/15": {"data": [{"id": 43, "url": hero}]},
         }
+        hero_status = 200
 
         def respond(request):
-            if str(request.url) == url:
+            if str(request.url) in images:
                 self.assertNotIn("authorization", request.headers)
-                return httpx.Response(200, content=image.getvalue())
+                return httpx.Response(200, content=images[str(request.url)])
             self.assertEqual(request.headers["Authorization"], "Bearer fixture-key")
+            if request.url.path == "/api/v2/heroes/game/15":
+                self.assertNotIn("dimensions", request.url.params)
+                if hero_status != 200:
+                    return httpx.Response(hero_status)
             return httpx.Response(200, json=responses[request.url.path])
 
+        client = httpx.Client
         transport = httpx.MockTransport(respond)
-        clients = [httpx.Client(transport=transport), httpx.Client(transport=transport)]
-        with patch.dict(os.environ, {"IGDB_CLIENT_ID": ""}), patch("backend.artwork.httpx.Client", side_effect=clients):
+        with patch("backend.artwork.httpx.Client", side_effect=lambda **kwargs: client(transport=transport, **kwargs)):
             found = self.client.post(endpoint + "/search")
             self.assertEqual(found.status_code, 200, found.text)
             self.assertIn("https://cdn2.steamgriddb.com ", found.headers["content-security-policy"])
             items = found.json()["items"]
-            self.assertEqual([item["url"] for item in items], [url])
-            saved = self.client.post(endpoint + "/select", json={"token": items[0]["token"]})
-            self.assertEqual(saved.status_code, 200, saved.text)
-            self.assertEqual(saved.json()["cover_source"], "SteamGridDB · 42")
+            self.assertEqual([(item["kind"], item["url"]) for item in items], [("cover", cover), ("background", hero)])
+            for kind, asset in zip(("cover", "background"), items):
+                saved = self.client.post(endpoint + "/select", json={"token": asset["token"]})
+                self.assertEqual(saved.status_code, 200, saved.text)
+                self.assertEqual(saved.json()[kind + "_source"], "SteamGridDB · " + asset["id"])
+                self.assertEqual(self.client.get(saved.json()[kind]).status_code, 200)
+            hero_status = 503
+            partial = self.client.post(endpoint + "/search").json()
+            self.assertEqual([item["url"] for item in partial["items"]], [cover])
+            self.assertTrue(any("HTTP 503" in issue for issue in partial["issues"]))
+            hero_status = 404
+            missing = self.client.post(endpoint + "/search").json()
+            self.assertEqual([item["url"] for item in missing["items"]], [cover])
+            self.assertEqual(missing["issues"], [])
 
-        denied = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(401)))
-        with patch.dict(os.environ, {"IGDB_CLIENT_ID": ""}), patch("backend.artwork.httpx.Client", return_value=denied):
+        denied = client(transport=httpx.MockTransport(lambda req: httpx.Response(401)))
+        with patch("backend.artwork.httpx.Client", return_value=denied):
             found = self.client.post(endpoint + "/search").json()
         self.assertIn("SteamGridDB отклонил ключ (HTTP 401)", found["issues"])
 
@@ -782,7 +803,7 @@ class LocalCatalogTest(unittest.TestCase):
             raise AssertionError(f"Unexpected Store request: {url}")
 
         client = httpx.Client
-        providers = {"PlayStation Store": True, "IGDB": False, "SteamGridDB": False}
+        providers = {"PlayStation Store": True, "SteamGridDB": False}
         with patch.object(artwork.Artwork, "providers", return_value=providers), patch.object(
             artwork.httpx, "Client", side_effect=lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs)
         ):
@@ -856,7 +877,7 @@ class LocalCatalogTest(unittest.TestCase):
                     raise AssertionError(f"Unexpected Store request: {request.url}")
 
                 client = httpx.Client
-                providers = {"PlayStation Store": True, "IGDB": False, "SteamGridDB": False}
+                providers = {"PlayStation Store": True, "SteamGridDB": False}
                 with patch.object(artwork.Artwork, "providers", return_value=providers), patch.object(
                     artwork.httpx, "Client",
                     side_effect=lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs),
@@ -934,7 +955,7 @@ class LocalCatalogTest(unittest.TestCase):
             raise AssertionError(f"Unexpected Store request: {url}")
 
         client = httpx.Client
-        providers = {"PlayStation Store": True, "IGDB": False, "SteamGridDB": False}
+        providers = {"PlayStation Store": True, "SteamGridDB": False}
         with patch.object(artwork.Artwork, "providers", return_value=providers), patch.object(
             artwork.httpx, "Client", side_effect=lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs),
         ):
@@ -1001,7 +1022,7 @@ class LocalCatalogTest(unittest.TestCase):
         self.client.post("/api/roots", json={"path": str(folder)})
         with patch.object(scanner, "cli_path", return_value=Path("fpkg-cli")), patch.object(
             scanner, "invoke", side_effect=[(0, CASTLEVANIA_INFO), (1, "No art")]
-        ), patch.object(artwork.Artwork, "providers", return_value={"IGDB": False}):
+        ), patch.object(artwork.Artwork, "providers", return_value={"SteamGridDB": False}):
             self.assertEqual(self.wait_job(self.client.post("/api/scan", json={}))["report"]["added"], 1)
         game = self.initial()
         self.assertEqual(game["file_state"], "online")

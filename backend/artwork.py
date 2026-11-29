@@ -32,8 +32,9 @@ LANGUAGE_PACK = re.compile(
     r"language pack|voice pack|voice[- ]?over pack|audio language|языков\w* пакет|пакет (?:язык\w*|озвучки)|"
     r"sprachpaket|pack de (?:idiomas?|langues?)|pacote de idioma|pacchetto lingu|言語パック|语言包|語言包|언어 팩", re.I,
 )
-IMAGE_HOSTS = {"images.igdb.com", "cdn.steamgriddb.com", "cdn2.steamgriddb.com", PS_STORE_HOST}
-ARTWORK_KEYS = ("IGDB_CLIENT_ID", "IGDB_CLIENT_SECRET", "IGDB_ACCESS_TOKEN", "STEAMGRIDDB_API_KEY")
+IMAGE_HOSTS = {"cdn.steamgriddb.com", "cdn2.steamgriddb.com", PS_STORE_HOST}
+STEAMGRIDDB_SOURCE = "SteamGridDB"
+ARTWORK_KEYS = ("STEAMGRIDDB_API_KEY",)
 logger = logging.getLogger(__name__)
 
 
@@ -632,7 +633,6 @@ class Artwork:
         if database is not None:
             directory = database.directory
         self.keys_file = directory / "artwork-keys.json" if directory is not None else None
-        self.igdb_token = None
 
     def saved_keys(self):
         if self.keys_file is None:
@@ -652,9 +652,6 @@ class Artwork:
                 data.pop(key, None)
             else:
                 data[key] = value
-        # A newly supplied secret takes precedence over an old token.
-        if changes.get("IGDB_CLIENT_SECRET") and "IGDB_ACCESS_TOKEN" not in changes:
-            data["IGDB_ACCESS_TOKEN"] = ""
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.keys_file.parent, delete=False) as stream:
             staged = Path(stream.name)
             try:
@@ -668,78 +665,45 @@ class Artwork:
         return {**{key: os.getenv(key) for key in ARTWORK_KEYS}, **self.saved_keys()}
 
     def providers(self):
-        keys = self.credentials()
-        return {
-            PS_STORE_SOURCE: True,
-            "IGDB": bool(keys["IGDB_CLIENT_ID"] and (keys["IGDB_ACCESS_TOKEN"] or keys["IGDB_CLIENT_SECRET"])),
-            "SteamGridDB": bool(keys["STEAMGRIDDB_API_KEY"]),
-        }
+        return {PS_STORE_SOURCE: True, STEAMGRIDDB_SOURCE: bool(self.credentials()["STEAMGRIDDB_API_KEY"])}
 
-    def igdb(self, client, title, platform):
-        keys = self.credentials()
-        client_id = keys["IGDB_CLIENT_ID"]
-        token = keys["IGDB_ACCESS_TOKEN"]
-        if not token:
-            identity = client_id, keys["IGDB_CLIENT_SECRET"]
-            cached = self.igdb_token
-            if cached and cached[0] == identity and cached[2] > time.monotonic():
-                token = cached[1]
-            else:
-                response = client.post("https://id.twitch.tv/oauth2/token", data={
-                    "client_id": client_id, "client_secret": identity[1],
-                    "grant_type": "client_credentials",
-                })
-                response.raise_for_status()
-                data = response.json()
-                token = data["access_token"]
-                self.igdb_token = identity, token, time.monotonic() + max(0, data["expires_in"] - 60)
-        platform_id = 167 if platform == "PS5" else 48
-        query = (
-            "search " + json.dumps(title, ensure_ascii=False) + "; "
-            "fields id,name,cover.image_id,artworks.image_id,first_release_date; "
-            "where platforms = (" + str(platform_id) + "); limit 10;"
-        )
-        try:
-            response = client.post("https://api.igdb.com/v4/games", content=query.encode(),
-                                   headers={"Client-ID": client_id, "Authorization": "Bearer " + token})
-            response.raise_for_status()
-        except httpx.HTTPStatusError as error:
-            if error.response.status_code == 401:
-                self.igdb_token = None
-            raise
-        result = []
-        for row in response.json():
-            cover = (row.get("cover") or {}).get("image_id")
-            images = [("cover", cover)] + [("background", art.get("image_id")) for art in row.get("artworks", [])[:4]]
-            for kind, frame in images:
-                if frame and re.fullmatch(r"[A-Za-z0-9_-]+", frame):
-                    size = "t_cover_big" if kind == "cover" else "t_1080p"
-                    result.append({"title": row["name"], "id": str(row["id"]) + "/" + frame, "source": "IGDB",
-                                   "kind": kind, "url": f"https://images.igdb.com/igdb/image/upload/{size}/{frame}.jpg",
-                                   "exact": comparable(title) == comparable(row["name"])})
-        return result
-
-    def steamgrid(self, client, title):
+    def steamgrid(self, client, title, *, kinds=("cover", "background"), exact_only=False):
         headers = {"Authorization": "Bearer " + (self.credentials()["STEAMGRIDDB_API_KEY"] or "")}
         base = "https://www.steamgriddb.com/api/v2"
         response = client.get(base + "/search/autocomplete/" + quote(title, safe=""), headers=headers)
+        if response.status_code == 404:
+            return [], []
         response.raise_for_status()
         matches = response.json().get("data", [])
         exact = [row for row in matches if comparable(row.get("name", "")) == comparable(title)]
-        if exact:
-            matches = exact
-        result = []
-        for game in matches[:2]:
+        if exact_only and len(exact) != 1:
+            return [], []
+        sources = (("cover", "grids", {"dimensions": "600x900"}, 6), ("background", "heroes", {}, 4))
+        result, issues = [], []
+        for game in (exact or matches)[:2]:
             game_id = int(game["id"])
-            grids = client.get(f"{base}/grids/game/{game_id}", headers=headers,
-                               params={"dimensions": "600x900", "types": "static", "nsfw": "false", "humor": "false"})
-            grids.raise_for_status()
-            covers = [art for art in grids.json().get("data", []) if image_url(art.get("url", ""))]
-            for art in covers[:6]:
-                result.append({"title": game["name"], "id": str(art["id"]), "kind": "cover",
-                               "source": "SteamGridDB", "url": art["url"], "exact": len(exact) == 1})
-            time.sleep(0.3)
-        return result
+            for kind, endpoint, filters, limit in sources:
+                if kind not in kinds:
+                    continue
+                params = {"types": "static", "nsfw": "false", "humor": "false", **filters}
+                try:
+                    response = client.get(f"{base}/{endpoint}/game/{game_id}", headers=headers, params=params)
+                    if response.status_code == 404:
+                        continue
+                    response.raise_for_status()
+                    images = [item for item in response.json().get("data", []) if image_url(item.get("url", ""))]
+                    for item in images[:limit]:
+                        result.append({"title": game["name"], "id": str(item["id"]), "kind": kind,
+                                       "source": STEAMGRIDDB_SOURCE, "url": item["url"], "exact": len(exact) == 1})
+                except httpx.HTTPStatusError as error:
+                    if error.response.status_code == 401:
+                        raise
+                    issues.append(f"{STEAMGRIDDB_SOURCE}: {endpoint} вернул HTTP {error.response.status_code}")
+                except (httpx.HTTPError, KeyError, TypeError, ValueError, AttributeError):
+                    issues.append(f"{STEAMGRIDDB_SOURCE}: не удалось загрузить {endpoint}")
+                finally:
+                    time.sleep(0.3)
+        return result, list(dict.fromkeys(issues))
 
     def store_lookup(self, client, title, content_id, fetch, *, allow_cross_platform=False, same_title_for_dlc=False,
                      is_usable=None):
@@ -844,24 +808,24 @@ class Artwork:
             raise failure
         return [] if found else None
 
-    def search(self, title, platform, content_id=None):
+    def search(self, title, content_id=None):
         available = self.providers()
         found, issues = [], []
         with httpx.Client(timeout=7, follow_redirects=False) as client:
-            sources = ((PS_STORE_SOURCE, lambda: self.playstation(client, title, content_id)),
-                       ("IGDB", lambda: self.igdb(client, title, platform)),
-                       ("SteamGridDB", lambda: self.steamgrid(client, title)))
+            sources = ((PS_STORE_SOURCE, lambda: (self.playstation(client, title, content_id), [])),
+                       (STEAMGRIDDB_SOURCE, lambda: self.steamgrid(client, title)))
             for label, obtain in sources:
                 if not available[label]:
                     continue
                 try:
-                    items = obtain()
+                    items, source_issues = obtain()
                     found.extend(items)
-                    if label == "SteamGridDB" and not items:
-                        issues.append("SteamGridDB не нашёл подходящих обложек")
+                    issues.extend(source_issues)
+                    if label == STEAMGRIDDB_SOURCE and not items and not source_issues:
+                        issues.append("SteamGridDB не нашёл подходящих обложек или фонов")
                 except httpx.HTTPStatusError as error:
                     status = error.response.status_code
-                    if label in ("SteamGridDB", "IGDB") and status == 401:
+                    if label == STEAMGRIDDB_SOURCE and status == 401:
                         issues.append(f"{label} отклонил ключ (HTTP {status})")
                     else:
                         issues.append(f"{label} вернул HTTP {status}")

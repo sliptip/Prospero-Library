@@ -46,7 +46,8 @@ class SettingsInput(BaseModel):
 
 
 class LibrarySettingsInput(BaseModel):
-    hide_recent: bool
+    hide_recent: bool | None = None
+    library_title: str | None = Field(default=None, max_length=80)
 
 
 class RootInput(BaseModel):
@@ -491,7 +492,7 @@ def create_app(data_directory=None, frontend_directory=None, app_updater=None):
     def search_artwork(game_id: int):
         with database.connect() as db:
             item = required_game(db, game_id)
-        found, issues = artwork.search(item["title"], (item["package_identity"] or item)["platform"], item["content_id"])
+        found, issues = artwork.search(item["title"], item["content_id"])
         stamp = time.monotonic()
         with database.lock:
             for key, (_, expires, _) in list(candidates.items()):
@@ -533,6 +534,7 @@ def create_app(data_directory=None, frontend_directory=None, app_updater=None):
             roots = [dict(row) for row in db.execute("SELECT * FROM roots ORDER BY id")]
         public = {key: value for key, value in config.items() if not key.startswith(STORE_PRODUCT_SETTING)}
         return {**public, "hide_recent": config.get("hide_recent") == "1",
+                "library_title": config.get("library_title") or "Моя библиотека",
                 "roots": roots, "providers": artwork.providers(), "cli_local": scanner.local_cli() is not None}
 
     @app.patch("/api/settings/artwork")
@@ -561,9 +563,16 @@ def create_app(data_directory=None, frontend_directory=None, app_updater=None):
 
     @app.patch("/api/settings/library")
     def save_library_settings(item: LibrarySettingsInput):
+        changes = {}
+        if item.hide_recent is not None:
+            changes["hide_recent"] = "1" if item.hide_recent else "0"
+        if item.library_title is not None:
+            changes["library_title"] = " ".join(item.library_title.split())
+        if not changes:
+            raise HTTPException(422, "Укажите настройку библиотеки")
         with database.connect() as db:
-            db.execute("INSERT INTO settings VALUES ('hide_recent',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                       ("1" if item.hide_recent else "0",))
+            db.executemany("INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                           changes.items())
         return get_settings()
 
     @app.put("/api/settings")

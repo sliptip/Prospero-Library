@@ -25,6 +25,7 @@ export function App() {
   const [health, setHealth] = useState<AppHealth | null>(null)
   const [appUpdate, setAppUpdate] = useState<'checking' | 'restarting' | DownloadProgress | null>(null)
   const [hideRecent, setHideRecent] = useState(false)
+  const [libraryTitle, setLibraryTitle] = useState('Моя библиотека')
   const [hasFolders, setHasFolders] = useState<boolean | null>(null)
   const [query, setQuery] = useState('')
   const [job, setJob] = useState<Job | null>(null)
@@ -42,6 +43,7 @@ export function App() {
     setGames(items)
     if (settings) {
       setHideRecent(settings.hide_recent)
+      setLibraryTitle(settings.library_title)
       setHasFolders(settings.roots.length > 0)
     }
     setReady(true)
@@ -248,7 +250,11 @@ export function App() {
           {ready && <button className="text-button" onClick={() => setJournalOpen(true)}>Журнал</button>}
           <button className="icon-button" aria-label="Закрыть уведомление" onClick={() => setError('')}><X size={17} /></button></div>}
         {!ready && !error && <p className="muted" role="status">Загружаю библиотеку…</p>}
-        {ready && home && <Library games={games} hideRecent={hideRecent} query={query}
+        {ready && home && <Library games={games} hideRecent={hideRecent} query={query} libraryTitle={libraryTitle}
+          saveTitle={async value => {
+            const settings = await api<Settings>('/settings/library', json('PATCH', { library_title: value }))
+            setLibraryTitle(settings.library_title)
+          }}
           open={game => showGame(game.id)} scan={addGames} scanning={updating} swap={swapGames} />}
         {ready && current && <GamePage key={current.id} game={current} back={() => navigate('/')} edit={() => setMode('edit')}
           onStoreDetails={saveStoreDetails}

@@ -65,11 +65,11 @@
 - Реальный вывод `fpkg-cli 3.2.0` при импорте PKG PS4/PS5 и наличие нужных файлов в выборочном извлечении. В тестах сканирования использованы временные файлы и подставной текст CLI.
 - Сборка и запуск Windows EXE, повторный старт, корректный выход и автозапуск трея.
 - Проверка запроса к Sony CDN и перехода на ProsperoPatches из Windows.
-- Поиск IGDB и SteamGridDB с действующими ключами.
+- Поиск SteamGridDB с действующим ключом.
 - Запуск Castlevania, доступность DLC, языки и сохранения на личной PS5 Pro.
 
 ## Источники
 
 - Дата релиза — [сообщение Konami](https://www.konami.com/games/us/en/topics/3538/). Обложка и фон — [карточка Castlevania в PlayStation Store](https://store.playstation.com/en-us/product/JP0101-PPSA35399_00-CVBCAPP000000000). Права на игровой арт принадлежат правообладателям.
-- Подключение внешнего оформления — [документация IGDB](https://api-docs.igdb.com/) и [SteamGridDB API v2](https://www.steamgriddb.com/api/v2).
+- Подключение внешнего оформления — [SteamGridDB API v2](https://www.steamgriddb.com/api/v2).
 - Title ID, сборка, размер, прошивка и статусы DLC взяты из ТЗ на Prospero Library. Карточка отображает отдельно дату выхода игры и дату добавления.

@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react'
-import { ArrowDownUp, ArrowRight, ChevronDown, CircleArrowUp, CircleCheck, Gamepad2, Grid2X2, GripVertical, LibraryBig, List, ScanLine, SlidersHorizontal, X } from 'lucide-react'
+import type { FormEvent } from 'react'
+import { ArrowDownUp, ArrowRight, Check, ChevronDown, CircleArrowUp, CircleCheck, Gamepad2, Grid2X2, GripVertical, LibraryBig, List, Pencil, ScanLine, SlidersHorizontal, X } from 'lucide-react'
 import { Game, PatchInfo, availableDlcCount, gameCount, patchCacheNote, patchLabel, russianSupport, sizeText, stored } from './model'
 
 type Props = { games: Game[]; hideRecent: boolean; query: string; open: (game: Game) => void; scan: () => void;
-  scanning: boolean; swap: (source: number, target: number) => Promise<void> }
+  libraryTitle: string; saveTitle: (title: string) => Promise<void>; scanning: boolean;
+  swap: (source: number, target: number) => Promise<void> }
 type Sort = 'added_at' | 'title' | 'release_date' | 'size_bytes' | 'update' | 'manual'
 type Filters = { dlc: boolean; ru_text: boolean; ru_audio: boolean; update: boolean }
 const defaults = { dlc: false, ru_text: false, ru_audio: false, update: false }
@@ -50,7 +52,44 @@ function Hero({ game, open }: { game: Game; open: () => void }) {
   </section>
 }
 
-export function Library({ games, hideRecent, query, open, scan, scanning, swap }: Props) {
+function LibraryTitle({ title, save }: { title: string; save: (value: string) => Promise<void> }) {
+  const [draft, setDraft] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+
+  function cancel() {
+    setDraft(null)
+    setError('')
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (draft === null || saving) return
+    setSaving(true)
+    setError('')
+    try { await save(draft); setDraft(null) }
+    catch (failure) { setError((failure as Error).message) }
+    finally { setSaving(false) }
+  }
+
+  return <>
+    {draft === null ? <div className="library-title">
+      <h1>{title}</h1>
+      <button type="button" className="icon-button" aria-label="Изменить название библиотеки" title="Изменить название библиотеки"
+        onClick={() => setDraft(title)}><Pencil size={16} /></button>
+    </div> : <form className="library-title" onSubmit={submit}
+      onKeyDown={event => { if (event.key === 'Escape' && !saving) cancel() }}>
+      <input aria-label="Название библиотеки" value={draft} maxLength={80} disabled={saving} autoFocus
+        placeholder="Моя библиотека" onChange={event => setDraft(event.target.value)} />
+      <button type="submit" className="icon-button" disabled={saving} aria-label="Сохранить название" title="Сохранить название"><Check size={19} /></button>
+      <button type="button" className="icon-button" disabled={saving} aria-label="Отменить изменение названия" title="Отменить изменение названия"
+        onClick={cancel}><X size={19} /></button>
+    </form>}
+    {error && <p role="alert">{error}</p>}
+  </>
+}
+
+export function Library({ games, hideRecent, query, open, scan, scanning, swap, libraryTitle, saveTitle }: Props) {
   const [platform, setPlatform] = useState(() => stored<'all' | 'PS5' | 'PS4'>('prospero-platform', 'all'))
   const [mode, setMode] = useState(() => stored<'grid' | 'list'>('prospero-mode', 'grid'))
   const [sort, setSort] = useState(() => stored<Sort>('prospero-sort', 'added_at'))
@@ -111,7 +150,7 @@ export function Library({ games, hideRecent, query, open, scan, scanning, swap }
 
   return <>
     <div className="page-intro">
-      <h1>Моя библиотека</h1>
+      <LibraryTitle title={libraryTitle} save={saveTitle} />
       <p>{gameCount(games.length)} в коллекции</p>
     </div>
     {recent && !search && <Hero game={recent} open={() => open(recent)} />}

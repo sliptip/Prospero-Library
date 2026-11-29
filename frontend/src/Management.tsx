@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
-import { Clipboard, Download, FileText, Folder, History, Plus, RefreshCw, RotateCcw, ScanLine, Trash2, X } from 'lucide-react'
+import { Clipboard, Download, FileText, Folder, History, Info, Plus, RefreshCw, RotateCcw, ScanLine, Trash2, X } from 'lucide-react'
 import { CompatiblePatch, Dialog, LatestPatchDate, ManualPatchDetails } from './Game'
 import { Cover } from './Library'
 import { api, dateText, json, patchCacheNote, patchFirmwareText, patchLabel, unknown } from './model'
@@ -89,43 +89,40 @@ function RootForm({ root, close, save }: { root: Root | null; close: () => void;
   </Dialog>
 }
 
-type ArtworkProvider = 'IGDB' | 'SteamGridDB'
-
-function ArtworkKeysDialog({ provider, close, save }: {
-  provider: ArtworkProvider; close: () => void; save: (keys: Record<string, string>) => Promise<void>;
+function SteamGridKeyDialog({ showHelp, close, save }: {
+  showHelp: boolean; close: () => void; save: (key: string) => Promise<void>;
 }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [help, setHelp] = useState(showHelp)
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    const keys = Object.fromEntries([...new FormData(event.currentTarget).entries()]
-      .map(([key, value]) => [key, String(value).trim()]).filter(([, value]) => value))
-    if (!Object.keys(keys).length) {
-      setError('Введи хотя бы одно значение.')
+    const key = String(new FormData(event.currentTarget).get('STEAMGRIDDB_API_KEY') || '').trim()
+    if (!key) {
+      setError('Введи ключ SteamGridDB.')
       return
     }
     setBusy(true)
     setError('')
-    try { await save(keys) }
+    try { await save(key) }
     catch (failure) {
       setError((failure as Error).message)
       setBusy(false)
     }
   }
-  return <Dialog title={'Настройки ' + provider} close={busy ? () => {} : close}>
+  return <Dialog title="Настройки SteamGridDB" close={busy ? () => {} : close}>
     <form onSubmit={submit} autoComplete="off">
       <div className="dialog-body form-grid">
-        {provider === 'IGDB' ? <>
-          <p className="muted span-two">Для доступа укажи Client ID, а также Client Secret или Access Token.</p>
-          <label className="field span-two">Client ID<input name="IGDB_CLIENT_ID" maxLength={2048} /></label>
-          <label className="field span-two">Client Secret<input type="password" name="IGDB_CLIENT_SECRET" autoComplete="new-password" maxLength={2048} /></label>
-          <label className="field span-two">Access Token<input type="password" name="IGDB_ACCESS_TOKEN" autoComplete="new-password" maxLength={2048} /></label>
-        </> : <label className="field span-two">Ключ SteamGridDB
+        <label className="field span-two">Ключ SteamGridDB
           <input type="password" name="STEAMGRIDDB_API_KEY" autoComplete="new-password" maxLength={2048} />
-        </label>}
-        <p className="muted span-two">{provider === 'IGDB'
-          ? 'Пустые поля сохраняют прежние значения. При вводе нового Client Secret пустое поле Access Token сбрасывает старый токен.'
-          : 'Чтобы заменить сохранённый ключ, введи новый.'}</p>
+        </label>
+        <button type="button" className="text-button span-two" aria-expanded={help} aria-controls="steamgrid-key-help"
+          onClick={() => setHelp(!help)}><Info size={15} /> Где взять ключ?</button>
+        <ol id="steamgrid-key-help" className="steamgrid-key-help span-two" hidden={!help}>
+          <li>Войди в свой аккаунт SteamGridDB.</li>
+          <li>Открой <a href="https://www.steamgriddb.com/profile/preferences/api" target="_blank" rel="noreferrer">Preferences → API</a> и создай ключ.</li>
+          <li>Скопируй ключ в поле выше и нажми «Сохранить».</li>
+        </ol>
         {error && <p className="error span-two" role="alert">{error}</p>}
       </div>
       <div className="dialog-footer">
@@ -146,7 +143,7 @@ export function SettingsPage({ refresh, setHideRecent, scan, running, openJourna
   const [restore, setRestore] = useState('')
   const [deleteBackup, setDeleteBackup] = useState('')
   const [backupError, setBackupError] = useState('')
-  const [artworkProvider, setArtworkProvider] = useState<ArtworkProvider | null>(null)
+  const [steamGridDialog, setSteamGridDialog] = useState<'key' | 'help' | null>(null)
   const [remove, setRemove] = useState<Root | null>(null)
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
@@ -255,11 +252,16 @@ export function SettingsPage({ refresh, setHideRecent, scan, running, openJourna
           <span>{name}</span>
           <span className="provider-actions">
             <small className={available ? 'positive' : 'muted'}>{available ? 'Настроен' : 'Ключ не задан'}</small>
-            {(name === 'IGDB' || name === 'SteamGridDB') && <button type="button" className="text-button"
-              disabled={busy} aria-label={(available ? 'Изменить' : 'Задать') + ' ключ ' + name}
-              onClick={() => { setNotice(''); setArtworkProvider(name) }}>
-              {available ? 'Изменить' : 'Задать'}
-            </button>}
+            {name === 'SteamGridDB' && <>
+              <button type="button" className="text-button" disabled={busy}
+                aria-label={(available ? 'Изменить' : 'Задать') + ' ключ ' + name}
+                onClick={() => { setNotice(''); setSteamGridDialog('key') }}>
+                {available ? 'Изменить' : 'Задать'}
+              </button>
+              <button type="button" className="icon-button" disabled={busy}
+                aria-label="Где взять ключ SteamGridDB?" title="Где взять ключ SteamGridDB?"
+                onClick={() => { setNotice(''); setSteamGridDialog('help') }}><Info size={16} /></button>
+            </>}
           </span>
         </li>)}</ul>
       </section>
@@ -288,11 +290,11 @@ export function SettingsPage({ refresh, setHideRecent, scan, running, openJourna
         <p className="muted">Результаты сканирования, проверки обновлений и ошибки приложения.</p>
       </section>
     </div>}
-    {artworkProvider && <ArtworkKeysDialog provider={artworkProvider} close={() => setArtworkProvider(null)} save={async keys => {
-      const { providers } = await api<Pick<Settings, 'providers'>>('/settings/artwork', json('PATCH', keys))
+    {steamGridDialog && <SteamGridKeyDialog showHelp={steamGridDialog === 'help'} close={() => setSteamGridDialog(null)} save={async key => {
+      const { providers } = await api<Pick<Settings, 'providers'>>('/settings/artwork', json('PATCH', { STEAMGRIDDB_API_KEY: key }))
       setSettings(current => current && { ...current, providers })
-      setArtworkProvider(null)
-      setNotice('Ключи сохранены')
+      setSteamGridDialog(null)
+      setNotice('Ключ сохранён')
     }} />}
     {rootForm !== false && <RootForm root={rootForm} close={() => setRootForm(false)} save={async () => {
       await load()

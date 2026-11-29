@@ -37,7 +37,7 @@ export type GameAbout = {
 }
 export type StoreMatch = { id: string; name: string; platform: Platform }
 export type Root = { id: number; path: string; state: 'offline' | 'online' | 'unknown' | 'partial' }
-export type Settings = { cli_path: string; cli_local: boolean; hide_recent: boolean; ps4_firmware: string; ps5_firmware: string; roots: Root[]; providers: Record<string, boolean> }
+export type Settings = { cli_path: string; cli_local: boolean; hide_recent: boolean; library_title: string; ps4_firmware: string; ps5_firmware: string; roots: Root[]; providers: Record<string, boolean> }
 export type Job = {
   id: number; kind: 'scan' | 'updates'; status: 'running' | 'cancelling' | 'done' | 'cancelled' | 'error' | 'interrupted';
   report: { current?: string; found: number; added: number; updated: number; skipped: number; errors: number; issues: string[] };

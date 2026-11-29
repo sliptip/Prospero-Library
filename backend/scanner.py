@@ -12,7 +12,8 @@ from pathlib import Path
 
 import httpx
 
-from .artwork import LANGUAGE_PACK, MAX_IMAGE, PS_STORE_PRODUCT, PS_STORE_SOURCE, Artwork, bounded_get, store_image
+from .artwork import (LANGUAGE_PACK, MAX_IMAGE, PS_STORE_PRODUCT, PS_STORE_SOURCE, STEAMGRIDDB_SOURCE,
+                      Artwork, bounded_get, store_image)
 from .catalog import version_key
 from .database import APP_DIRECTORY, now
 from .seed import PUBLISHER_METADATA
@@ -456,17 +457,25 @@ def enrich_import(database, game_id, build_id, executable, path, metadata, art, 
         if paths:
             candidates.update(ps5_assets(database, build_id, executable, path, paths, stop))
 
-    if ("cover" in missing and "cover" not in candidates and art.providers()["IGDB"]
-            and game["title"] != metadata["title_id"] and not stop.is_set()):
+    missing_images = missing - candidates.keys()
+    if (missing_images and game["title"] != metadata["title_id"] and not stop.is_set()
+            and art.providers()[STEAMGRIDDB_SOURCE]):
         try:
             with httpx.Client(timeout=6, follow_redirects=False) as client:
-                found = art.igdb(client, game["title"], game["platform"])
-            exact = [item for item in found if item["kind"] == "cover" and item["exact"]]
-            if len(exact) == 1:
-                candidate = exact[0]
-                candidates["cover"] = (art.download(candidate), f"IGDB · {candidate['id']}")
+                found, issues = art.steamgrid(client, game["title"], kinds=missing_images, exact_only=True)
+            for issue in issues:
+                logger.info("%s, карточка %s", issue, game_id)
+            for kind in sorted(missing_images):
+                if stop.is_set():
+                    return
+                candidate = next((item for item in found if item["kind"] == kind), None)
+                if candidate:
+                    try:
+                        candidates[kind] = (art.download(candidate), f"{STEAMGRIDDB_SOURCE} · {candidate['id']}")
+                    except (httpx.HTTPError, ValueError):
+                        logger.info("Изображение SteamGridDB недоступно для карточки %s (%s)", game_id, kind)
         except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
-            logger.info("Обложка IGDB недоступна для карточки %s", game_id)
+            logger.info("Оформление SteamGridDB недоступно для карточки %s", game_id)
         stop.wait(.25)
 
     if candidates and not stop.is_set():

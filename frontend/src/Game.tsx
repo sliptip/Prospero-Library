@@ -734,7 +734,7 @@ export function ArtworkDialog({ game, close, save }: { game: Game; close: () => 
           '/games/' + game.id + '/artwork/search', { method: 'POST' })
         setResults(response.items)
         setInfo(response.issues.join('. ') || (response.items.length ? '' :
-          Object.values(response.sources).some(Boolean) ? 'Варианты не найдены.' : 'IGDB и SteamGridDB можно подключить в настройках.'))
+          response.sources.SteamGridDB ? 'Варианты не найдены.' : 'SteamGridDB можно подключить в настройках.'))
       })}><Download size={16} /> {busy ? 'Подождите…' : 'Найти варианты онлайн'}</button>
       {info && <p className="muted note" role="status">{info}</p>}
       {error && <p className="error" role="alert">{error}</p>}
