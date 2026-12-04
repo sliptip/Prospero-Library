@@ -662,24 +662,6 @@ export function GamePage({ game, back, edit, art, updates, updating, removed, on
           {item.label && <span className="status-pill">{item.label}</span>}
         </div>)}</div>
       </section>}
-      {!!game.patch.dlc_updates?.length && <section className="panel span-two">
-        <details>
-          <summary>Версии дополнений по данным Sony CDN</summary>
-          <ul className="dlc-list">
-            {game.patch.dlc_updates.map(update => <li className="dlc-row" key={update.content_id}>
-              <div className="dlc-icon"><Box size={19} /></div>
-              <div>
-                <strong>{game.dlc.find(item => item.content_id === update.content_id)?.name || update.content_id}</strong>
-                <p>Версия {update.version}{update.firmware && <> · Прошивка {patchFirmwareText(update.firmware)}</>}</p>
-                {(update.metadata_ver || update.pfs_revision) && <p className="mono">
-                  {[update.metadata_ver && 'metadata_ver ' + update.metadata_ver,
-                    update.pfs_revision && 'pfs_revision ' + update.pfs_revision].filter(Boolean).join(' · ')}
-                </p>}
-              </div>
-            </li>)}
-          </ul>
-        </details>
-      </section>}
       <section className="panel">
         <h2>Локализация</h2>
         <dl className="meta-grid">
