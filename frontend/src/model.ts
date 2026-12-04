@@ -10,9 +10,11 @@ export type LocalPackage = {
 export type StoreLocalization = { screen: string[] | null; audio: string[] | null }
 export type CustomLocalization = { source: string | null; interface: string | null; subtitles: string | null; audio: string | null }
 export type Patch = { version: string; firmware: string | null; source: string; checked_at: string; size_bytes: number | null }
+export type DlcUpdate = { content_id: string; version: string; firmware: string | null; metadata_ver: string | null; pfs_revision: string | null; checked_at: string }
 export type PatchState = 'unknown' | 'available' | 'current' | 'error'
 export type PatchInfo = {
   state: PatchState; latest: Patch | null; manual: Patch | null; compatible: Patch | null;
+  dlc_updates?: DlcUpdate[];
   latest_date: { kind: 'released' | 'created' | 'archived'; date: string } | null;
   target: string | null; history: Patch[]; cached: boolean; manual_active: boolean;
   check: { state: string; message: string | null; checked_at: string; last_success: string | null; source: string } | null;

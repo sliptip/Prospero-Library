@@ -40,7 +40,14 @@ def game_body(game, **changes):
     return {**{key: value for key, value in game.items() if key in fields}, **changes}
 
 
-def drop_package_locations(db):
+def mock_patch_requests(respond):
+    factory = httpx.Client
+    return patch.object(patches.httpx, "Client",
+                        side_effect=lambda **kwargs: factory(transport=httpx.MockTransport(respond), **kwargs))
+
+
+def restore_pre_v7_schema(db):
+    db.execute("DROP TABLE dlc_updates")
     db.execute("ALTER TABLE files DROP COLUMN last_path")
     db.execute("ALTER TABLE files DROP COLUMN seen_at")
     db.execute("ALTER TABLE ps4_extras DROP COLUMN last_path")
@@ -522,7 +529,7 @@ class LocalCatalogTest(unittest.TestCase):
         file = older / "library.db"
         with sqlite3.connect(self.data / "library.db") as current, sqlite3.connect(file) as legacy:
             current.backup(legacy)
-            drop_package_locations(legacy)
+            restore_pre_v7_schema(legacy)
             legacy.execute("DROP TABLE patch_dates")
             legacy.execute("DROP TABLE ps4_extras")
             legacy.execute("DROP TABLE custom_localizations")
@@ -547,7 +554,7 @@ class LocalCatalogTest(unittest.TestCase):
         content_id = self.initial()["content_id"]
         cached = {"language": "ru", "description": "Описание в старой базе"}
         with sqlite3.connect(self.data / "library.db") as db:
-            drop_package_locations(db)
+            restore_pre_v7_schema(db)
             db.execute("DROP TABLE patch_dates")
             db.execute("DROP TABLE ps4_extras")
             db.execute("DROP TABLE custom_localizations")
@@ -563,7 +570,7 @@ class LocalCatalogTest(unittest.TestCase):
         legacy = self.root / "previous.db"
         with sqlite3.connect(self.data / "library.db") as current, sqlite3.connect(legacy) as old:
             current.backup(old)
-            drop_package_locations(old)
+            restore_pre_v7_schema(old)
             old.execute("DROP TABLE patch_dates")
             old.execute("DROP TABLE ps4_extras")
             old.execute("PRAGMA user_version=3")
@@ -583,7 +590,7 @@ class LocalCatalogTest(unittest.TestCase):
             (1, "Исключённое", None, "absent", "ABSENT-ID"),
         ]
         with sqlite3.connect(file) as old:
-            drop_package_locations(old)
+            restore_pre_v7_schema(old)
             old.execute("DROP TABLE patch_dates")
             old.execute("DELETE FROM dlc")
             old.executemany("INSERT INTO dlc (game_id,name,description,status,content_id) VALUES (?,?,?,?,?)", rows)
@@ -1071,8 +1078,7 @@ class LocalCatalogTest(unittest.TestCase):
             (lambda _: httpx.Response(200, content=b"<malformed"), "Некорректный XML манифеста Sony CDN"),
         ):
             with self.subTest(expected=expected):
-                client = httpx.Client(transport=httpx.MockTransport(transport))
-                with patch.object(patches.httpx, "Client", return_value=client):
+                with mock_patch_requests(transport):
                     job = self.wait_job(self.client.post("/api/updates?game_id=1"))
                 self.assertEqual(job["report"]["errors"], 1)
                 self.assertIn(expected, job["report"]["issues"][0])
@@ -1084,14 +1090,94 @@ class LocalCatalogTest(unittest.TestCase):
                 10061, "Connection refused"
             )
 
-        client = httpx.Client(transport=httpx.MockTransport(proxy_error))
-        with patch.object(patches.httpx, "Client", return_value=client):
+        with mock_patch_requests(proxy_error):
             self.wait_job(self.client.post("/api/updates?game_id=1"))
         log = self.client.get("/api/logs").json()["text"]
         self.assertIn("GET XML " + VERSION_URI, log)
         self.assertIn("[Errno 10061] Connection refused", log)
         self.assertIn("https://[скрыто]@proxy.example", log)
         self.assertNotIn("demo:secret", log)
+
+    def test_sony_ps5_manifest_trust_is_isolated_and_dlc_versions_are_separate(self):
+        cid = "JP0101-PPSA35399_00-ADDON00000000001"
+        xml = f"""<title_patch nptitleid="PPSA35399_00">
+            <app_tag content_ver="01.004.000" system_ver="337641479"/>
+            <ac_tag content_id="{cid}" content_ver="01.007.000" metadata_ver="2">
+                <package content_ver="01.099.000" pfs_revision="3" system_ver="337641479"/>
+            </ac_tag>
+            <ac_tag content_id="JP0101-PPSA12345_00-ADDON00000000001" content_ver="09.000.000"/>
+        </title_patch>"""
+        manifest_ok = True
+        requests = []
+        client_factory = httpx.Client
+
+        def make_client(*, verify, **kwargs):
+            pinned = isinstance(verify, ssl.SSLContext)
+            if pinned:
+                self.assertIn(patches.SONY_CA.read_bytes(), verify.get_ca_certs(binary_form=True))
+                self.assertEqual(verify.verify_mode, ssl.CERT_REQUIRED)
+                self.assertTrue(verify.check_hostname)
+                self.assertEqual(verify.minimum_version, ssl.TLSVersion.TLSv1_2)
+
+            def respond(request):
+                requests.append(request.url.host)
+                self.assertFalse(kwargs["follow_redirects"])
+                if pinned:
+                    self.assertEqual(request.url.host, patches.PS5_HOST)
+                    if manifest_ok:
+                        return httpx.Response(200, text=xml)
+                    return httpx.Response(404)
+                self.assertEqual(request.url.host, patches.PATCH_SITE_HOST)
+                return httpx.Response(404)
+
+            return client_factory(transport=httpx.MockTransport(respond), **kwargs)
+
+        with patch.object(patches, "manifest_verifier", return_value=True), patch.object(
+            patches.httpx, "Client", side_effect=make_client
+        ):
+            self.wait_job(self.client.post("/api/updates?game_id=1"))
+            self.assertEqual(requests, [patches.PS5_HOST, patches.PATCH_SITE_HOST])
+            game = self.initial()
+            self.assertEqual(game["patch"]["latest"]["version"], "01.004.000")
+            self.assertEqual(game["patch"]["latest"]["source"], patches.SOURCE)
+            self.assertNotIn(cid, [item["content_id"] for item in game["dlc"]])
+            row, = game["patch"]["dlc_updates"]
+            self.assertEqual((row["content_id"], row["version"], row["metadata_ver"], row["pfs_revision"]),
+                             (cid, "01.099.000", "2", "3"))
+            manifest_ok = False
+            self.wait_job(self.client.post("/api/updates?game_id=1"))
+            self.assertEqual(self.initial()["patch"]["dlc_updates"], [row])
+        backup = self.client.post("/api/backups").json()["name"]
+        response = self.client.post("/api/backups/restore", json={"name": backup})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self.initial()["patch"]["dlc_updates"], [row])
+
+    def test_sony_ps5_verifier_rejects_a_modified_certificate(self):
+        invalid = self.root / "modified.der"
+        invalid.write_bytes(patches.SONY_CA.read_bytes() + b"x")
+        with patch.object(patches, "SONY_CA", invalid), self.assertRaisesRegex(ValueError, "Отпечаток"):
+            patches.sony_ps5_verifier()
+
+    def test_store_retries_enhanced_game_using_the_base_slug_and_exact_id(self):
+        package = "UP4162-PPSA25286_00-0206770389642527"
+        official = "UP4162-PPSA25286_00-0653729629077452"
+        other = "UP4162-PPSA12345_00-0653729629077452"
+        requests = []
+
+        def respond(request):
+            requests.append(request.url.path)
+            if request.url.path.endswith("/crimson-desert-enhanced/"):
+                return httpx.Response(404)
+            offers = [{"productId": cid, "productType": "FULL_GAME", "name": "Crimson Desert Enhanced"}
+                      for cid in (official, other)]
+            return httpx.Response(200, text='<body data-product-info="'
+                                  + html.escape(json.dumps({"skus": offers}), quote=True) + '">')
+
+        with httpx.Client(transport=httpx.MockTransport(respond), follow_redirects=False) as client:
+            product, options = artwork.find_store_matches(client, "Crimson Desert Enhanced", package)
+        self.assertEqual(requests, ["/en-us/games/crimson-desert-enhanced/", "/en-us/games/crimson-desert/"])
+        self.assertEqual(product, official)
+        self.assertEqual([option["id"] for option in options], [official])
 
     def test_windows_manifest_verifier_keeps_tls_checks(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(patches.sys, "platform", "win32"):
@@ -1234,8 +1320,7 @@ class LocalCatalogTest(unittest.TestCase):
                 self.assertEqual(str(request.url), VERSION_URI)
                 return httpx.Response(200, content=b'<titlepatch><package content_ver="01.003.000" system_ver="337641479" release_date="2026-11-13"/></titlepatch>')
 
-            patch_client = httpx.Client(transport=httpx.MockTransport(patch_response))
-            with patch.object(patches.httpx, "Client", return_value=patch_client):
+            with mock_patch_requests(patch_response):
                 self.assertEqual(self.wait_job(self.client.post("/api/updates?game_id=1"))["report"]["updated"], 1)
             self.assertEqual(self.initial()["patch"]["target"], "13.60")
             moved = self.root / "Перенесённая коллекция"
@@ -1354,8 +1439,7 @@ class LocalCatalogTest(unittest.TestCase):
             os.utime(base, (time.time() - 15,) * 2)
             self.automatic_checks.stop()
             official_patch = {"version": "01.10", "firmware": None, "size_bytes": None}
-            client = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(404)))
-            with patch.object(patches.httpx, "Client", return_value=client), \
+            with mock_patch_requests(lambda req: httpx.Response(404)), \
                     patch.object(patches, "retrieve_patch_site", return_value=[official_patch]) as archive:
                 self.assertEqual(scan()["added"], 1)
                 automatic = self.wait_for_job(self.client.get("/api/jobs/latest").json())
@@ -1445,8 +1529,7 @@ class LocalCatalogTest(unittest.TestCase):
         def response(req):
             requests.append(req.url)
             return httpx.Response(200, content=xml)
-        client = httpx.Client(transport=httpx.MockTransport(response))
-        with patch.object(patches.httpx, "Client", return_value=client):
+        with mock_patch_requests(response):
             job = self.wait_job(self.client.post("/api/updates?game_id=1"))
         self.assertEqual(job["report"]["updated"], 1, job)
         self.assertEqual(str(requests[0]), VERSION_URI)
@@ -1457,8 +1540,7 @@ class LocalCatalogTest(unittest.TestCase):
         self.assertIsNone(update["latest_date"])
 
         for status, expected in [(429, "error"), (404, "unknown")]:
-            client = httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(status)))
-            with patch.object(patches.httpx, "Client", return_value=client):
+            with mock_patch_requests(lambda _: httpx.Response(status)):
                 self.wait_job(self.client.post("/api/updates?game_id=1"))
             update = self.initial()["patch"]
             self.assertEqual(update["check"]["state"], expected)
@@ -1474,15 +1556,13 @@ class LocalCatalogTest(unittest.TestCase):
 
         def timeout(_):
             raise httpx.ReadTimeout("fixture")
-        client = httpx.Client(transport=httpx.MockTransport(timeout))
-        with patch.object(patches.httpx, "Client", return_value=client):
+        with mock_patch_requests(timeout):
             self.wait_job(self.client.post("/api/updates?game_id=1"))
         self.assertEqual(self.initial()["patch"]["state"], "available")
         self.assertTrue(self.initial()["patch"]["cached"])
 
         xml = b'<titlepatch><patch version="01.012.000"/></titlepatch>'
-        client = httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, content=xml)))
-        with patch.object(patches.httpx, "Client", return_value=client):
+        with mock_patch_requests(lambda _: httpx.Response(200, content=xml)):
             self.wait_job(self.client.post("/api/updates?game_id=1"))
         update = self.initial()["patch"]
         self.assertEqual(update["latest"]["version"], "01.012.000")
@@ -1519,8 +1599,7 @@ class LocalCatalogTest(unittest.TestCase):
             return httpx.Response(200, json={"success": True, "titleid": title, "patches": archive_versions})
 
         def check():
-            client = httpx.Client(transport=httpx.MockTransport(respond))
-            with patch.object(patches.httpx, "Client", return_value=client):
+            with mock_patch_requests(respond):
                 self.wait_job(self.client.post("/api/updates?game_id=1"))
             return self.initial()["patch"]
 
@@ -1552,7 +1631,7 @@ class LocalCatalogTest(unittest.TestCase):
             patches.save_check(db, 1, "ok", "2026-11-27T00:00:00Z", None, "01.001.000", [{
                 "version": "01.001.000", "firmware": "13.60", "size_bytes": None,
             }])
-            drop_package_locations(db)
+            restore_pre_v7_schema(db)
             db.execute("DROP TABLE patch_dates")
             db.execute("PRAGMA user_version=5")
         with TestClient(create_app(self.data), base_url="http://localhost") as restarted:
@@ -1574,7 +1653,7 @@ class LocalCatalogTest(unittest.TestCase):
                        (root, build))
             db.execute("""INSERT INTO ps4_extras (root_id,relpath,size_bytes,mtime,title_id,kind,title,version)
                           VALUES (?,'PS4/Update.pkg',100,0,'CUSA12345','patch','Update','01.01')""", (root,))
-            drop_package_locations(db)
+            restore_pre_v7_schema(db)
             db.execute("PRAGMA user_version=6")
         with TestClient(create_app(self.data), base_url="http://localhost") as restarted:
             card = restarted.get(f"/api/games/{game_id}").json()
@@ -1594,8 +1673,7 @@ class LocalCatalogTest(unittest.TestCase):
                     f'<titlepatch><package content_ver="{online_version}" system_ver="337641479"/></titlepatch>'
                 ).encode())
 
-            client = httpx.Client(transport=httpx.MockTransport(respond))
-            with patch.object(patches.httpx, "Client", return_value=client):
+            with mock_patch_requests(respond):
                 self.wait_job(self.client.post("/api/updates?game_id=1"))
             return self.initial()["patch"]
 
@@ -1675,8 +1753,7 @@ class LocalCatalogTest(unittest.TestCase):
             self.assertEqual(json.loads(request.content), {"titleid": title, "key": key})
             return httpx.Response(200, json={"success": True, "titleid": title, "patches": entries})
 
-        client = httpx.Client(transport=httpx.MockTransport(respond))
-        with patch.object(patches.httpx, "Client", return_value=client):
+        with mock_patch_requests(respond):
             self.assertEqual(self.wait_job(self.client.post("/api/updates?game_id=1"))["report"]["updated"], 1)
         site_url = f"https://{patches.PATCH_SITE_HOST}"
         self.assertEqual(requests, [("GET", VERSION_URI), ("GET", f"{site_url}/{title}"),

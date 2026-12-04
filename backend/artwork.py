@@ -193,14 +193,25 @@ def find_store_matches(client, title, content_id, *, all_editions=False):
     if not name or name == content_id[7:16].lower():
         return None, []
     locale = {"EP": "en-gb", "JP": "ja-jp", "HP": "en-hk"}.get(content_id[:2], "en-us")
-    slug = quote(name.replace(" ", "-"), safe="-")
-    links = PlayStationEditionLinks(name, content_id, include_package=all_editions)
-    try:
-        page = bounded_get(client, f"https://www.playstation.com/{locale}/games/{slug}/", 4_000_000)
-        links.feed(page.decode("utf-8", errors="replace"))
-        links.close()
-    except (httpx.HTTPError, ValueError) as error:
-        logger.info("PlayStation: поиск страницы для %s не удался (%s)", content_id, type(error).__name__)
+    short_name = re.sub(r"(?: ps5 pro)? enhanced$", "", name)
+    for candidate in dict.fromkeys((name, short_name)):
+        if not candidate:
+            return None, []
+        slug = quote(candidate.replace(" ", "-"), safe="-")
+        links = PlayStationEditionLinks(candidate, content_id, include_package=all_editions)
+        try:
+            page = bounded_get(client, f"https://www.playstation.com/{locale}/games/{slug}/", 4_000_000)
+            links.feed(page.decode("utf-8", errors="replace"))
+            links.close()
+            break
+        except httpx.HTTPStatusError as error:
+            logger.info("PlayStation: %s для %s вернул HTTP %s", slug, content_id, error.response.status_code)
+            if not (error.response.is_redirect or error.response.status_code in (404, 410)):
+                return None, []
+        except (httpx.HTTPError, ValueError) as error:
+            logger.info("PlayStation: поиск страницы для %s не удался (%s)", content_id, type(error).__name__)
+            return None, []
+    else:
         return None, []
 
     choices = {}
@@ -211,6 +222,8 @@ def find_store_matches(client, title, content_id, *, all_editions=False):
             choices[offer["id"]] = offer
     for product in sorted(links.matches):
         choices.setdefault(product, {"id": product, "name": title, "platform": store_platform(product)})
+    if candidate != name:
+        choices = {product: offer for product, offer in choices.items() if same_store_title(content_id, product)}
     exact = [product for product in choices if same_store_title(content_id, product)]
     if not all_editions and len(exact) == 1:
         return exact[0], list(choices.values())
@@ -227,7 +240,9 @@ def find_store_matches(client, title, content_id, *, all_editions=False):
                         if key.startswith("Product:") and isinstance(entry, dict) and (
                             offer := full_store_offer(entry, product_id=key.removeprefix("Product:"))
                         ):
-                            if all_editions or offer["id"] != content_id:
+                            if (all_editions or offer["id"] != content_id) and (
+                                candidate == name or same_store_title(content_id, offer["id"])
+                            ):
                                 choices[offer["id"]] = offer
                 if (not all_editions and default in choices and same_store_title(content_id, default)
                         and store_title_label(choices[default]["name"]) == name):

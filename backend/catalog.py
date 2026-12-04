@@ -187,7 +187,12 @@ def patch_view(db, game, target):
         state = "current" if local_version >= reference_version else "available"
     elif not reference_version and check and check["state"] == "error":
         state = "error"
+    dlc_updates = [dict(row) for row in db.execute(
+        """SELECT content_id, version, firmware, metadata_ver, pfs_revision, checked_at
+           FROM dlc_updates WHERE game_id=? ORDER BY content_id""", (game["id"],),
+    )]
     return {"state": state, "latest": latest, "manual": manual, "compatible": compatible, "history": history,
+            "dlc_updates": dlc_updates,
             "latest_date": dict(latest_date) if latest_date else None,
             "manual_active": manual_active, "cached": bool(latest and check["state"] != "ok"), "target": target or None,
             "check": dict(check) if check else None}

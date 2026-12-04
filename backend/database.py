@@ -10,7 +10,7 @@ from threading import RLock
 BASE = Path(__file__).resolve().parent.parent
 APP_DIRECTORY = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else BASE
 APP_ID = 1347571527
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 LEGACY_DLC_STATUSES = {"configured": "included", "verified": "included", "absent": "not_added"}
 SCHEMA = """
 CREATE TABLE games (
@@ -83,6 +83,13 @@ CREATE TABLE patch_dates (
     date TEXT NOT NULL, PRIMARY KEY (game_id, version, kind)
 );
 """
+DLC_UPDATES_SCHEMA = """
+CREATE TABLE dlc_updates (
+    game_id INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+    content_id TEXT NOT NULL, version TEXT NOT NULL, firmware TEXT, metadata_ver TEXT, pfs_revision TEXT,
+    checked_at TEXT NOT NULL, PRIMARY KEY (game_id, content_id)
+);
+"""
 PACKAGE_LOCATION_MIGRATIONS = (
     "ALTER TABLE files ADD COLUMN last_path TEXT",
     "ALTER TABLE files ADD COLUMN seen_at INTEGER NOT NULL DEFAULT 0",
@@ -97,6 +104,7 @@ SCHEMAS[4] = SCHEMAS[3] + PS4_EXTRA_SCHEMA + PS4_EXTRA_INDEX
 SCHEMAS[5] = SCHEMAS[4]
 SCHEMAS[6] = SCHEMAS[5] + PATCH_DATES_SCHEMA
 SCHEMAS[7] = SCHEMAS[6] + ";\n".join(PACKAGE_LOCATION_MIGRATIONS) + ";"
+SCHEMAS[8] = SCHEMAS[7] + DLC_UPDATES_SCHEMA
 
 
 def now():
@@ -140,6 +148,8 @@ def upgrade(db, version, before_migration=None):
                 folder = PureWindowsPath(root) if PureWindowsPath(root).drive else Path(root)
                 locations.append((str(folder / relative), root_id, relative))
             db.executemany(f"UPDATE {table} SET last_path=? WHERE root_id=? AND relpath=?", locations)
+    if version < 8:
+        db.execute(DLC_UPDATES_SCHEMA)
     db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 

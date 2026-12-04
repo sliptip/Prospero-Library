@@ -1,4 +1,5 @@
 """Retrieve patch metadata over HTTPS from Sony and the PlayStation patch archives."""
+import hashlib
 import json
 import logging
 import os
@@ -7,8 +8,10 @@ import ssl
 import sys
 import time
 import xml.etree.ElementTree as ET
+from contextlib import ExitStack
 from datetime import datetime
 from html.parser import HTMLParser
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
@@ -31,6 +34,8 @@ PATCH_ARCHIVES = {"PPSA": (PATCH_SITE, PATCH_SITE_HOST), "CUSA": (ORBIS_PATCH_SI
 PATCH_HOST_NAMES = {host: name for name, host in PATCH_ARCHIVES.values()}
 PS5_HOST = "sgst.prod.dl.playstation.net"
 PS4_HOST = "gs-sec.ww.np.dl.playstation.net"
+SONY_CA = Path(__file__).with_name("certs") / "scei-dnas-root-05.der"
+SONY_CA_SHA256 = "51d5a7833f67f1d1c6212f75997e4b83dada0f7910ba4b5a3fa4e9b7b9bc827c"
 MAX_MANIFEST = 1_500_000
 URL_CREDENTIALS = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@")
 
@@ -40,6 +45,18 @@ def manifest_verifier():
     if sys.platform == "win32" and not custom_ca:
         return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     return True
+
+
+def sony_ps5_verifier():
+    der = SONY_CA.read_bytes()
+    if hashlib.sha256(der).hexdigest() != SONY_CA_SHA256:
+        raise ValueError("Отпечаток корневого сертификата Sony не совпадает")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_verify_locations(cadata=der)
+    # Allow the legacy Sony signature for this single host, with modern TLS ciphers.
+    context.set_ciphers("HIGH:!aNULL:!eNULL:@SECLEVEL=0")
+    return context
 
 
 def certificate_error(error):
@@ -161,6 +178,13 @@ def read_patch(fields, title, *, provider=SOURCE):
     return row
 
 
+def xml_fields(node):
+    fields = {normalized(key): value for key, value in node.attrib.items()}
+    fields.update({normalized(child.tag.rsplit("}", 1)[-1]): child.text for child in node
+                   if len(child) == 0 and child.text})
+    return fields
+
+
 def parse_xml(data, title):
     if re.search(br"<!\s*(?:DOCTYPE|ENTITY)\b", data.replace(b"\0", b""), re.I):
         raise ValueError("Недопустимая XML-структура")
@@ -169,19 +193,41 @@ def parse_xml(data, title):
                 if normalized(key) in {"titleid", "nptitleid"}}
     if declared and declared != {title}:
         raise ValueError(f"Title ID в XML должен совпадать с карточкой {title}")
-    patches, manifests = [], set()
-    for node in root.iter():
+    patches, manifests, dlc = [], set(), {}
+    pending = [root]
+    while pending:
+        node = pending.pop()
         tag = normalized(node.tag.rsplit("}", 1)[-1])
-        fields = dict(node.attrib)
-        fields.update({child.tag.rsplit("}", 1)[-1]: child.text for child in node
-                       if len(child) == 0 and child.text})
+        fields = xml_fields(node)
+        if tag == "actag":
+            content_id = fields.get("contentid", "").strip()
+            if title.startswith("PPSA") and re.fullmatch(rf"[A-Z]{{2}}[0-9]{{4}}-{title}_00-[A-Z0-9]{{16}}", content_id):
+                for entry in node.iter():
+                    metadata = {**fields, **xml_fields(entry)}
+                    patch = read_patch(metadata, title)
+                    if not patch:
+                        continue
+                    previous = dlc.get(content_id, {})
+                    current_version = version_key(patch["version"])
+                    previous_version = version_key(previous.get("version"))
+                    if current_version < previous_version:
+                        continue
+                    row = {"content_id": content_id, "version": patch["version"], "firmware": patch["firmware"]}
+                    for key in ("metadata_ver", "pfs_revision"):
+                        row[key] = (metadata.get(normalized(key)) or "").strip()[:64] or None
+                    if current_version == previous_version:
+                        for key in ("firmware", "metadata_ver", "pfs_revision"):
+                            row[key] = row[key] or previous.get(key)
+                    dlc[content_id] = row
+            continue
+        pending.extend(reversed(node))
         urls = [*fields.values(), node.text or ""]
         manifests.update(value.strip() for value in urls if safe_manifest_url(value, title, manifest=True))
-        if tag in {"package", "patch", "update", "hybridpackage", "latestpatch"}:
+        if tag in {"package", "patch", "update", "hybridpackage", "latestpatch", "apptag"}:
             patch = read_patch(fields, title)
             if patch:
                 patches.append(patch)
-    return patches, manifests
+    return patches, manifests, list(dlc.values())
 
 
 def parse_json(data, title):
@@ -201,12 +247,12 @@ def parse_json(data, title):
 
 def retrieve(client, uri, title):
     if not safe_manifest_url(uri, title):
-        return []
-    rows, manifests = parse_xml(fetch_manifest(client, uri.strip(), "XML"), title)
-    logger.info("Sony CDN: %s, XML содержит %s записей патчей и %s ссылок на JSON",
-                title, len(rows), len(manifests))
+        return [], []
+    rows, manifests, dlc = parse_xml(fetch_manifest(client, uri.strip(), "XML"), title)
+    logger.info("Sony CDN: %s, XML содержит %s записей патчей, %s дополнений и %s ссылок на JSON",
+                title, len(rows), len(dlc), len(manifests))
     if rows and all(row["firmware"] and row["size_bytes"] for row in rows):
-        return ordered_patches(rows)
+        return ordered_patches(rows), dlc
     first_error = None
     for manifest in sorted(manifests)[:4]:
         try:
@@ -216,9 +262,9 @@ def retrieve(client, uri, title):
             first_error = first_error or error
         except (httpx.HTTPError, ValueError) as error:
             first_error = first_error or error
-    if not rows and first_error:
+    if not (rows or dlc) and first_error:
         raise first_error
-    return ordered_patches(rows)
+    return ordered_patches(rows), dlc
 
 
 def ordered_patches(rows):
@@ -314,16 +360,25 @@ def check_all(database, report, stop, publish, *, game_id=None, game_ids=None):
     verifier = manifest_verifier()
     if verifier is not True:
         logger.info("Проверка TLS через системное хранилище Windows")
-    with httpx.Client(timeout=8, follow_redirects=False, verify=verifier,
-                      headers={"User-Agent": f"Prospero-Library/{__version__}"},
-                      event_hooks={"response": [log_response]}) as client:
+    options = dict(timeout=8, follow_redirects=False, headers={"User-Agent": f"Prospero-Library/{__version__}"},
+                   event_hooks={"response": [log_response]})
+    with ExitStack() as stack:
+        client = stack.enter_context(httpx.Client(verify=verifier, **options))
+        sony_client = None
+        if any((game.get("package_identity") or game)["title_id"].startswith("PPSA") for game in games):
+            try:
+                context = sony_ps5_verifier()
+                sony_client = stack.enter_context(httpx.Client(verify=context, **options))
+                logger.info("Sony CDN PS5: HTTPS с комплектным сертификатом SCEI DNAS Root 05")
+            except (OSError, ValueError) as error:
+                logger.warning("Sony CDN PS5: не удалось настроить комплектный сертификат (%s)", error)
         for game in games:
             if stop.is_set():
                 return
             report["found"] += 1
             report["current"] = game["title"]
             publish()
-            checked = check_one(database, client, game, stop)
+            checked = check_one(database, client, game, stop, sony_client=sony_client)
             if checked is None:
                 return
             state, message = checked
@@ -339,12 +394,12 @@ def check_all(database, report, stop, publish, *, game_id=None, game_ids=None):
 
 
 def check_sony(client, uri, title):
-    rows = []
+    rows, dlc = [], []
     state = "unknown"
     message = "Ссылка на манифест Sony отсутствует"
     if uri and safe_manifest_url(uri, title):
         try:
-            rows = retrieve(client, uri, title)
+            rows, dlc = retrieve(client, uri, title)
             state = "ok" if rows else "unknown"
             message = None if rows else "Манифест не содержит подтверждённой версии"
         except httpx.HTTPStatusError as error:
@@ -379,14 +434,15 @@ def check_sony(client, uri, title):
             state, message = "error", f"Некорректный JSON манифеста Sony CDN (строка {error.lineno}, столбец {error.colno})"
         except (ValueError, TypeError, AttributeError) as error:
             state, message = "error", f"Не удалось разобрать манифест Sony CDN ({type(error).__name__})"
-    return rows, state, message
+    return rows, dlc, state, message
 
 
-def check_one(database, client, game, stop):
+def check_one(database, client, game, stop, *, sony_client=None):
     stamp = now()
     title = (game.get("package_identity") or game)["title_id"]
     source = SOURCE
-    rows, state, message = check_sony(client, game["version_uri"], title)
+    manifest_client = (sony_client or client) if title.startswith("PPSA") else client
+    rows, dlc, state, message = check_sony(manifest_client, game["version_uri"], title)
     archive = PATCH_ARCHIVES.get(title[:4])
     if rows and archive and not stop.is_set():
         latest = rows[0]
@@ -426,4 +482,11 @@ def check_one(database, client, game, stop):
     with database.connect() as db:
         if db.execute("SELECT 1 FROM games WHERE id=?", (game["id"],)).fetchone():
             save_check(db, game["id"], state, stamp, message, rows[0]["version"] if rows else None, rows, source=source)
+            db.executemany(
+                """INSERT INTO dlc_updates VALUES (?,?,?,?,?,?,?)
+                   ON CONFLICT(game_id,content_id) DO UPDATE SET version=excluded.version, firmware=excluded.firmware,
+                     metadata_ver=excluded.metadata_ver, pfs_revision=excluded.pfs_revision, checked_at=excluded.checked_at""",
+                [(game["id"], item["content_id"], item["version"], item["firmware"],
+                  item["metadata_ver"], item["pfs_revision"], stamp) for item in dlc],
+            )
     return state, message

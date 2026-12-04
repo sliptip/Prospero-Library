@@ -297,11 +297,20 @@ def run(screenshots, browser_executable):
                 route.fulfill(json=details)
 
             page.route("**/api/games/1/about", store_about)
+            with sqlite3.connect(directory / "data" / "library.db") as db:
+                db.execute("INSERT INTO dlc_updates VALUES (1,?,?,?,?,?,?)",
+                           ("JP0101-PPSA35399_00-ADDON00000000001", "01.003.000", "13.60", "2", "3",
+                            "2026-12-04T11:00:00+00:00"))
+            page.reload(wait_until="networkidle")
             page.get_by_role("button", name="Открыть карточку").click()
             expect(page.get_by_role("heading", name="Игра в коллекции")).to_be_visible()
             expect(page.get_by_text("01.000.000", exact=True)).to_be_visible()
             expect(page.get_by_text("Preorder Alucard Skin DLC", exact=True)).to_be_visible()
             expect(page.get_by_text("В образе", exact=True)).to_have_count(2)
+            sony_dlc = page.get_by_text("Версии дополнений по данным Sony CDN", exact=True)
+            expect(sony_dlc).to_be_visible()
+            sony_dlc.click()
+            expect(page.get_by_text("Версия 01.003.000 · Прошивка 13.60", exact=True)).to_be_visible()
             expect(page.get_by_text("Совместимый патч", exact=False)).to_have_count(0)
             expect(page.get_by_text("Официальная", exact=True)).to_be_visible()
             expect(page.get_by_text("Английский, Японский", exact=True)).to_be_visible()
