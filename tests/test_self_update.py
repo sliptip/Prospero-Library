@@ -58,8 +58,9 @@ class SelfUpdateTest(unittest.TestCase):
         from launcher.tray import REG_KEY, REG_VALUE, wait_health
 
         with TemporaryDirectory(prefix="Prospero rename smoke ") as directory, socket.socket() as available_port:
-            root = Path(directory)
+            root = Path(directory).resolve()
             previous = root / windows_asset_name("0.2.0")
+            original_path = Path(directory) / previous.name
             destination = root / windows_asset_name(__version__)
             shutil.copyfile(PACKAGED_EXE, previous)
             staged = root / ".prospero-update-legacy-smoke"
@@ -71,7 +72,7 @@ class SelfUpdateTest(unittest.TestCase):
             base = f"http://127.0.0.1:{port}"
             environment = {
                 **os.environ, "PROSPERO_DATA": str(root / "data"), "PROSPERO_PORT": str(port),
-                "PROSPERO_EMPTY_LIBRARY": "1", "PROSPERO_TEST_ROOT": str(root), "PROSPERO_TEST_EXE": str(previous),
+                "PROSPERO_EMPTY_LIBRARY": "1", "PROSPERO_TEST_ROOT": str(root), "PROSPERO_TEST_EXE": str(original_path),
             }
 
             def powershell(script):
@@ -87,7 +88,7 @@ class SelfUpdateTest(unittest.TestCase):
                     original = winreg.QueryValueEx(key, REG_VALUE)
                 except FileNotFoundError:
                     original = None
-                winreg.SetValueEx(key, REG_VALUE, 0, winreg.REG_SZ, f'"{previous}" --background')
+                winreg.SetValueEx(key, REG_VALUE, 0, winreg.REG_SZ, f'"{original_path}" --background')
                 try:
                     with patch.dict(os.environ, environment):
                         process = start_exe(previous, "--background")
@@ -108,9 +109,10 @@ class SelfUpdateTest(unittest.TestCase):
                         winreg.DeleteValue(key, REG_VALUE)
                     else:
                         winreg.SetValueEx(key, REG_VALUE, 0, original[1], original[0])
-                    powershell("$prefix=$env:PROSPERO_TEST_ROOT + '\\'; Get-CimInstance Win32_Process | "
-                               "Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($prefix) } | "
-                               "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }")
+                    powershell("$prefix=$env:PROSPERO_TEST_ROOT + '\\'; $processes = Get-CimInstance Win32_Process | "
+                               "Where-Object { $_.ExecutablePath -like ($prefix + '*') }; foreach ($process in $processes) { "
+                               "Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue; "
+                               "Wait-Process -Id $process.ProcessId -Timeout 5 -ErrorAction SilentlyContinue }")
 
     def test_download_verifies_release_metadata_and_bytes_across_redirect(self):
         def respond(request):

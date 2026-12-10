@@ -93,8 +93,8 @@ def retarget_autostart(previous, destination):
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_KEY, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
             value, kind = winreg.QueryValueEx(key, REG_VALUE)
-            command = f'"{previous}" --background'
-            if isinstance(value, str) and value.lower() == command.lower():
+            command = re.fullmatch(r'"([^"]+)"\s+--background', value, re.IGNORECASE) if isinstance(value, str) else None
+            if command and Path(command[1]).resolve() == previous:
                 winreg.SetValueEx(key, REG_VALUE, 0, kind, f'"{destination}" --background')
     except FileNotFoundError:
         pass
@@ -105,6 +105,8 @@ RETARGET_SHORTCUTS = r"""
 $previous = $env:PROSPERO_PREVIOUS_EXE
 $destination = $env:PROSPERO_CURRENT_EXE
 $shell = New-Object -ComObject WScript.Shell -ErrorAction Stop
+$filesystem = New-Object -ComObject Scripting.FileSystemObject -ErrorAction Stop
+$shortPrevious = $filesystem.GetFile($previous).ShortPath
 $folders = @(
     [Environment]::GetFolderPath('DesktopDirectory'),
     [Environment]::GetFolderPath('Startup'),
@@ -119,9 +121,11 @@ $links = @(
 )
 foreach ($file in $links) {
     $link = $shell.CreateShortcut($file.FullName)
-    if ($link.TargetPath -ne $previous) { continue }
+    $target = $link.TargetPath
+    if ($target -ne $previous -and (!$filesystem.FileExists($target) -or
+            $filesystem.GetFile($target).ShortPath -ne $shortPrevious)) { continue }
     $link.TargetPath = $destination
-    if ($link.IconLocation -match ('^' + [regex]::Escape($previous) + '(,\s*-?\d+)$')) {
+    if ($link.IconLocation -match ('^' + [regex]::Escape($target) + '(,\s*-?\d+)$')) {
         $link.IconLocation = $destination + $Matches[1]
     }
     $link.Save()
