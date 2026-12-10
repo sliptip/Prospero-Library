@@ -31,6 +31,10 @@ def version_tuple(version):
     return tuple(map(int, version.split(".")))
 
 
+def windows_asset_name(version):
+    return f"Prospero-Library-{version}-Windows-x64.exe"
+
+
 def latest_release(client, current):
     response = client.get(RELEASE_API, headers={"Accept": "application/vnd.github+json"})
     if response.status_code == 404:
@@ -45,7 +49,7 @@ def latest_release(client, current):
     version = tag[1:]
     if version_tuple(version) <= version_tuple(current):
         return None
-    name = f"Prospero-Library-{version}-Windows-x64.exe"
+    name = windows_asset_name(version)
     url = f"https://github.com/{REPOSITORY}/releases/download/{tag}/{name}"
     asset = next((item for item in data.get("assets", []) if item.get("name") == name), None)
     if not asset or asset.get("browser_download_url") != url:

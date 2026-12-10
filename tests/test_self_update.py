@@ -1,5 +1,10 @@
 import hashlib
+import os
+import shutil
+import socket
 import sqlite3
+import subprocess
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -12,9 +17,11 @@ import httpx
 from fastapi.testclient import TestClient
 
 from backend import __version__
-from backend.app_updates import RELEASE_API, REPOSITORY, Release, UpdateError, download_release, latest_release
+from backend.app_updates import (
+    RELEASE_API, REPOSITORY, Release, UpdateError, download_release, latest_release, windows_asset_name,
+)
 from backend.main import create_app
-from launcher.app_update import UpdateRolledBack, activate_update
+from launcher.app_update import UpdateRolledBack, activate_update, launch_with_release_name, start_exe
 
 VERSION = "1.2.10"
 FILE = f"Prospero-Library-{VERSION}-Windows-x64.exe"
@@ -22,9 +29,89 @@ DOWNLOAD = f"https://github.com/{REPOSITORY}/releases/download/v{VERSION}/{FILE}
 CDN = "https://release-assets.githubusercontent.com/preview"
 EXE = b"MZ test executable"
 DIGEST = hashlib.sha256(EXE).hexdigest()
+PACKAGED_EXE = Path(__file__).resolve().parents[1] / "dist" / "Prospero Library.exe"
 
 
 class SelfUpdateTest(unittest.TestCase):
+    def test_release_name_bootstrap_preserves_the_original_on_collision_or_failed_start(self):
+        with TemporaryDirectory() as directory:
+            target = Path(directory) / windows_asset_name("0.2.0")
+            target.write_bytes(EXE)
+            destination = target.with_name(FILE)
+            destination.write_bytes(b"another file")
+            with patch("launcher.app_update.start_exe") as start:
+                self.assertFalse(launch_with_release_name(target, VERSION, ["--background"]))
+                start.assert_not_called()
+            self.assertEqual(destination.read_bytes(), b"another file")
+            destination.unlink()
+            failed = Mock()
+            failed.poll.return_value = 1
+            with patch("launcher.app_update.start_exe", return_value=failed):
+                self.assertFalse(launch_with_release_name(target, VERSION, ["--background"]))
+            self.assertEqual(target.read_bytes(), EXE)
+            self.assertFalse(destination.exists())
+            self.assertEqual(list(target.parent.glob(".prospero-rename-*")), [])
+
+    @unittest.skipUnless(os.name == "nt" and PACKAGED_EXE.is_file(), "requires the packaged Windows EXE")
+    def test_packaged_exe_moves_from_legacy_name_after_update_commit(self):
+        import winreg
+        from launcher.tray import REG_KEY, REG_VALUE, wait_health
+
+        with TemporaryDirectory(prefix="Prospero rename smoke ") as directory, socket.socket() as available_port:
+            root = Path(directory)
+            previous = root / windows_asset_name("0.2.0")
+            destination = root / windows_asset_name(__version__)
+            shutil.copyfile(PACKAGED_EXE, previous)
+            staged = root / ".prospero-update-legacy-smoke"
+            staged.mkdir()
+            (staged / "previous.exe").touch()
+            available_port.bind(("127.0.0.1", 0))
+            port = available_port.getsockname()[1]
+            available_port.close()
+            base = f"http://127.0.0.1:{port}"
+            environment = {
+                **os.environ, "PROSPERO_DATA": str(root / "data"), "PROSPERO_PORT": str(port),
+                "PROSPERO_EMPTY_LIBRARY": "1", "PROSPERO_TEST_ROOT": str(root), "PROSPERO_TEST_EXE": str(previous),
+            }
+
+            def powershell(script):
+                return subprocess.check_output(
+                    ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                    env=environment, timeout=20, text=True,
+                ).strip()
+
+            shortcut = "$link=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $env:PROSPERO_TEST_ROOT 'Prospero.lnk')); "
+            powershell(shortcut + "$link.TargetPath=$env:PROSPERO_TEST_EXE; $link.Save()")
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, REG_KEY, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+                try:
+                    original = winreg.QueryValueEx(key, REG_VALUE)
+                except FileNotFoundError:
+                    original = None
+                winreg.SetValueEx(key, REG_VALUE, 0, winreg.REG_SZ, f'"{previous}" --background')
+                try:
+                    with patch.dict(os.environ, environment):
+                        process = start_exe(previous, "--background")
+                    self.assertTrue(wait_health(base, process=process, version=__version__, timeout=35))
+                    self.assertTrue(previous.is_file())
+                    self.assertTrue(destination.is_file())
+                    (staged / "finished").touch()
+                    self.assertEqual(process.wait(timeout=20), 0)
+                    deadline = time.monotonic() + 22
+                    while previous.exists() and time.monotonic() < deadline:
+                        time.sleep(.15)
+                    self.assertFalse(previous.exists())
+                    self.assertTrue(wait_health(base, version=__version__))
+                    self.assertEqual(winreg.QueryValueEx(key, REG_VALUE)[0], f'"{destination}" --background')
+                    self.assertEqual(Path(powershell(shortcut + "$link.TargetPath")), destination)
+                finally:
+                    if original is None:
+                        winreg.DeleteValue(key, REG_VALUE)
+                    else:
+                        winreg.SetValueEx(key, REG_VALUE, 0, original[1], original[0])
+                    powershell("$prefix=$env:PROSPERO_TEST_ROOT + '\\'; Get-CimInstance Win32_Process | "
+                               "Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($prefix) } | "
+                               "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }")
+
     def test_download_verifies_release_metadata_and_bytes_across_redirect(self):
         def respond(request):
             if str(request.url) == RELEASE_API:

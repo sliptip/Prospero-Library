@@ -1,6 +1,9 @@
 """Apply a verified EXE after the Windows tray process has stopped."""
 import ctypes
+import filecmp
+import logging
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -13,9 +16,12 @@ from pathlib import Path
 
 import httpx
 
-from backend.app_updates import UpdateError, download_release, latest_release, version_tuple
+from backend.app_updates import VERSION, UpdateError, download_release, latest_release, version_tuple, windows_asset_name
 
 STAGING_PREFIX = ".prospero-update-"
+RENAME_PREFIX = ".prospero-rename-"
+RELEASE_EXE = re.compile(rf"Prospero-Library-{VERSION.pattern}-Windows-x64\.exe", re.IGNORECASE)
+logger = logging.getLogger(__name__)
 
 
 class UpdateRolledBack(UpdateError):
@@ -55,6 +61,91 @@ class TrayUpdater:
         helper = staged / "helper.exe"
         shutil.copyfile(self.target, helper)
         start_exe(helper, "--apply-update", os.getpid(), self.port, version, self.target, self.database_path)
+
+
+def launch_with_release_name(previous, current, arguments):
+    destination = previous.with_name(windows_asset_name(current))
+    if not RELEASE_EXE.fullmatch(previous.name) or previous.name.lower() == destination.name.lower():
+        return False
+    stage = None
+    installed = False
+    child = None
+    try:
+        stage = Path(tempfile.mkdtemp(prefix=RENAME_PREFIX, dir=previous.parent))
+        if destination.exists():
+            if not filecmp.cmp(previous, destination, shallow=False):
+                raise UpdateError(f"Имя EXE уже занято: {destination.name}")
+        else:
+            pending = stage / "pending.exe"
+            shutil.copyfile(previous, pending)
+            # Windows rename will not overwrite a file already using the release name.
+            pending.rename(destination)
+            installed = True
+        child = start_exe(destination, "--finish-exe-rename", previous, os.getpid(), stage, *arguments)
+        deadline = time.monotonic() + 28
+        while child.poll() is None and time.monotonic() < deadline:
+            if (stage / "ready").is_file():
+                # The existing updater may still need its original target for rollback.
+                try:
+                    if wait_for_activation(previous.parent):
+                        (stage / "committed").touch()
+                except OSError as error:
+                    logger.warning("Не удалось подтвердить замену имени EXE: %s", error)
+                return True
+            time.sleep(.1)
+        raise UpdateError("Не удалось запустить Prospero под новым именем.")
+    except (OSError, UpdateError, subprocess.SubprocessError) as error:
+        logger.warning("Не удалось обновить имя EXE: %s", error)
+        try:
+            if child is not None:
+                stop_child(child)
+            if installed:
+                remove_old_exe(destination)
+        except (OSError, subprocess.SubprocessError) as cleanup_error:
+            logger.warning("Не удалось удалить временный EXE: %s", cleanup_error)
+        finally:
+            if stage is not None:
+                shutil.rmtree(stage, ignore_errors=True)
+        return False
+
+
+def finish_exe_rename(stage, previous, destination, parent_pid, retarget):
+    try:
+        (stage / "ready").touch()
+        wait_for_exit(parent_pid)
+        if (stage / "committed").is_file() and filecmp.cmp(previous, destination, shallow=False):
+            retarget(previous, destination)
+            remove_old_exe(previous)
+    except (OSError, UpdateError, subprocess.SubprocessError) as error:
+        logger.warning("Не удалось завершить переименование EXE: %s", error)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+        clean_finished_updates(destination.parent)
+
+
+def wait_for_activation(directory):
+    backups = [path for path in directory.glob(f"{STAGING_PREFIX}*/previous.exe") if path.is_file()]
+    if not backups:
+        return True
+    newest = max(backups, key=lambda path: path.stat().st_mtime_ns).parent
+    deadline = time.monotonic() + 10
+    while not (newest / "finished").is_file() and newest.is_dir():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(.1)
+    return True
+
+
+def remove_old_exe(path):
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(.15)
 
 
 def wait_for_exit(pid):
@@ -159,4 +250,8 @@ def apply_update(pid, port, version, target, database_path, wait_health):
 def clean_finished_updates(directory):
     for staged in directory.glob(f"{STAGING_PREFIX}*"):
         if (staged / "finished").is_file():
+            try:
+                (staged / "helper.exe").unlink(missing_ok=True)
+            except OSError:
+                continue
             shutil.rmtree(staged, ignore_errors=True)

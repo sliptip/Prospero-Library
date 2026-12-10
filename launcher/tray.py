@@ -4,6 +4,7 @@ import json
 import os
 import re
 import socket
+import subprocess
 import sys
 import time
 import webbrowser
@@ -17,8 +18,12 @@ import uvicorn
 from dotenv import load_dotenv
 from PIL import Image, ImageDraw
 
+from backend import __version__
 from backend.database import APP_DIRECTORY, app_data_directory
-from launcher.app_update import TrayUpdater, apply_update, clean_finished_updates
+from launcher.app_update import (
+    RELEASE_EXE, RENAME_PREFIX, TrayUpdater, apply_update, clean_finished_updates, finish_exe_rename,
+    launch_with_release_name,
+)
 
 TITLE = "Prospero Library"
 REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -70,17 +75,70 @@ def autostart():
         return False
 
 
-def toggle_start(icon, _):
+def toggle_start(icon, _, executable):
     import winreg
     try:
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, REG_KEY) as key:
             if autostart():
                 winreg.DeleteValue(key, REG_VALUE)
             else:
-                winreg.SetValueEx(key, REG_VALUE, 0, winreg.REG_SZ, '"' + sys.executable + '" --background')
+                winreg.SetValueEx(key, REG_VALUE, 0, winreg.REG_SZ, f'"{executable}" --background')
     except OSError:
         notify_error("Не удалось изменить автозапуск")
     icon.update_menu()
+
+
+def retarget_autostart(previous, destination):
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_KEY, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+            value, kind = winreg.QueryValueEx(key, REG_VALUE)
+            command = f'"{previous}" --background'
+            if isinstance(value, str) and value.lower() == command.lower():
+                winreg.SetValueEx(key, REG_VALUE, 0, kind, f'"{destination}" --background')
+    except FileNotFoundError:
+        pass
+
+
+# Only shortcuts whose target is the exact previous EXE are touched.
+RETARGET_SHORTCUTS = r"""
+$previous = $env:PROSPERO_PREVIOUS_EXE
+$destination = $env:PROSPERO_CURRENT_EXE
+$shell = New-Object -ComObject WScript.Shell -ErrorAction Stop
+$folders = @(
+    [Environment]::GetFolderPath('DesktopDirectory'),
+    [Environment]::GetFolderPath('Startup'),
+    [IO.Path]::GetDirectoryName($previous),
+    (Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar')
+)
+$links = @(
+    foreach ($folder in ($folders | Where-Object { $_ } | Select-Object -Unique)) {
+        Get-ChildItem -LiteralPath $folder -Filter '*.lnk' -File -ErrorAction SilentlyContinue
+    }
+    Get-ChildItem -LiteralPath ([Environment]::GetFolderPath('Programs')) -Filter '*.lnk' -File -Recurse -ErrorAction SilentlyContinue
+)
+foreach ($file in $links) {
+    $link = $shell.CreateShortcut($file.FullName)
+    if ($link.TargetPath -ne $previous) { continue }
+    $link.TargetPath = $destination
+    if ($link.IconLocation -match ('^' + [regex]::Escape($previous) + '(,\s*-?\d+)$')) {
+        $link.IconLocation = $destination + $Matches[1]
+    }
+    $link.Save()
+}
+"""
+
+
+def retarget_launchers(previous, destination):
+    try:
+        retarget_autostart(previous, destination)
+    finally:
+        powershell = Path(os.environ["SystemRoot"], "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+        subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command", RETARGET_SHORTCUTS],
+                       env={**os.environ, "PROSPERO_PREVIOUS_EXE": str(previous),
+                            "PROSPERO_CURRENT_EXE": str(destination)}, timeout=15, check=True,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
 
 
 def mutex():
@@ -99,7 +157,7 @@ def mutex():
     return handle, error == 183, close
 
 
-def tray_menu(pystray, shutdown, base, directory):
+def tray_menu(pystray, shutdown, base, directory, updater):
     def open_page(path=""):
         return lambda *_: webbrowser.open(base + path)
 
@@ -129,13 +187,13 @@ def tray_menu(pystray, shutdown, base, directory):
         item("Проверить обновления игр", start_job("updates")),
         item("Настройки", open_page("/settings")),
         item("Журнал работы", open_logs),
-        item("Запускать вместе с Windows", toggle_start, checked=lambda _: autostart(),
-             enabled=getattr(sys, "frozen", False)),
+        item("Запускать вместе с Windows", lambda icon, item: toggle_start(icon, item, updater.target),
+             checked=lambda _: autostart(), enabled=updater is not None),
         item("Выход", lambda *_: shutdown()),
     )
 
 
-def run_tray():
+def run_tray(rename=None):
     import pystray
     directory = data_directory()
     port = int(os.getenv("PROSPERO_PORT", "8000"))
@@ -172,12 +230,16 @@ def run_tray():
             app = create_app(directory, app_updater=updater)
             server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port,
                                 log_config=None, access_log=False, proxy_headers=False, timeout_graceful_shutdown=15))
-            icon = pystray.Icon("prospero-library", tray_icon(), TITLE, tray_menu(pystray, shutdown, base, directory))
+            icon = pystray.Icon("prospero-library", tray_icon(), TITLE, tray_menu(pystray, shutdown, base, directory, updater))
             runner = Thread(target=server.run, kwargs={"sockets": [listener]}, name="prospero-http", daemon=True)
             runner.start()
             try:
                 if not wait_health(base, runner):
                     raise RuntimeError("Локальный сервер не запустился. Проверьте каталог данных и журнал.")
+                if rename is not None:
+                    previous, parent_pid, stage = rename
+                    Thread(target=finish_exe_rename, args=(stage, previous, updater.target, parent_pid, retarget_launchers),
+                           name="prospero-exe-rename", daemon=True).start()
                 if "--background" not in sys.argv:
                     webbrowser.open(base)
                 icon.run()
@@ -188,12 +250,28 @@ def run_tray():
         close(handle)
 
 
+def run_packaged():
+    arguments = sys.argv[1:]
+    if len(arguments) == 6 and arguments[0] == "--apply-update":
+        apply_update(*arguments[1:], wait_health)
+        return
+    current = Path(sys.executable).resolve()
+    if len(arguments) >= 4 and arguments[0] == "--finish-exe-rename":
+        previous, parent_pid, stage = Path(arguments[1]).resolve(), int(arguments[2]), Path(arguments[3]).resolve()
+        if (previous.parent != current.parent or stage.parent != current.parent or previous == current
+                or not RELEASE_EXE.fullmatch(previous.name) or not stage.name.startswith(RENAME_PREFIX)):
+            raise ValueError("Некорректное расположение файлов Prospero.")
+        run_tray((previous, parent_pid, stage))
+    elif not launch_with_release_name(current, __version__, arguments):
+        run_tray()
+
+
 if __name__ == "__main__":
     if os.name != "nt":
         raise SystemExit("Запускатор трея предназначен для Windows")
     try:
-        if len(sys.argv) == 7 and sys.argv[1] == "--apply-update" and getattr(sys, "frozen", False):
-            apply_update(*sys.argv[2:], wait_health)
+        if getattr(sys, "frozen", False):
+            run_packaged()
         else:
             run_tray()
     except Exception as error:
