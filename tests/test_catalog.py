@@ -292,6 +292,39 @@ class LocalCatalogTest(unittest.TestCase):
         self.assertEqual(requests, [f"/ru-ua/product/{content_id}", f"/ja-jp/product/{content_id}",
                                     f"/en-us/product/{content_id}", "/ru-ua/concept/227770"])
 
+    def test_store_concept_without_a_product_supplies_description_and_artwork(self):
+        concept_id = "229768"
+        item = {"id": concept_id, "defaultProduct": None, "name": "Безумцы™",
+                "releaseDate": {"type": "DAY_MONTH_YEAR", "value": "2018-03-07T00:00:00Z"},
+                "descriptions": [{"type": "LONG", "value": "Официальное описание игры"}],
+                "screenLanguages": ["ru"],
+                "media": [{"type": "IMAGE", "role": "MASTER", "url": "https://image.api.playstation.com/cover.jpg"},
+                          {"type": "IMAGE", "role": "GAMEHUB_COVER_ART", "url": "https://image.api.playstation.com/bg.jpg"}]}
+        cache = {"cache": {f"Concept:{concept_id}": item}}
+        fragment = {"text": f'<script>{json.dumps(cache)}</script>'}
+        props = {"conceptId": concept_id, "locale": "ru-ua", "batarangs": {"info": fragment, "media-carousel": fragment}}
+        payload = json.dumps({"props": {"pageProps": props}}).replace("<", r"\u003c")
+        path = f"/ru-ua/concept/{concept_id}"
+
+        for package in ("EP9000-CUSA09638_00-0000000000000000", "EP9000-CUSA99999_00-0000000000000000"):
+            with self.subTest(package=package):
+                def store(request):
+                    if request.url.path == path:
+                        return httpx.Response(200, text=f'<script id="__NEXT_DATA__">{payload}</script>')
+                    if package.startswith("EP9000-CUSA99999") and "/product/" in request.url.path:
+                        return httpx.Response(302, headers={"Location": path})
+                    return httpx.Response(404)
+
+                with httpx.Client(transport=httpx.MockTransport(store)) as client:
+                    info = artwork.playstation_about(client, package)
+                    media = artwork.Artwork().playstation(client, "Frantics", package)
+                self.assertEqual(info["description"], "Официальное описание игры")
+                self.assertEqual(info["release_date"], "2018-03-07")
+                self.assertEqual(info["url"], "https://store.playstation.com" + path)
+                self.assertEqual(info["localization"], {"screen": None, "audio": None})
+                self.assertEqual({entry["kind"] for entry in media}, {"cover", "background"})
+                self.assertTrue(all(entry["source"] == artwork.PS_STORE_SOURCE for entry in media))
+
     def test_legacy_store_cache_survives_offline_and_picks_up_languages(self):
         content_id = self.initial()["content_id"]
         saved = {"language": "ru", "description": "Русское описание в базе"}

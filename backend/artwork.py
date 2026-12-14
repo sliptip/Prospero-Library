@@ -28,6 +28,8 @@ PS_STORE_PRODUCT = re.compile(r"[A-Z]{2}[0-9]{4}-(?:PPSA|CUSA)[0-9]{5}_00-[A-Z0-
 STORE_PRODUCT_ALIASES = {
     "UP2045-CUSA27069_00-NSTW000000000000": "UP2045-PPSA03332_00-6824837102800807",
 }
+# Confirmed PlayStation Store game pages for disc releases without a live product page.
+STORE_DISC_CONCEPTS = {"CUSA09638": "229768"}  # Frantics
 LANGUAGE_PACK = re.compile(
     r"language pack|voice pack|voice[- ]?over pack|audio language|языков\w* пакет|пакет (?:язык\w*|озвучки)|"
     r"sprachpaket|pack de (?:idiomas?|langues?)|pacote de idioma|pacchetto lingu|言語パック|语言包|語言包|언어 팩", re.I,
@@ -109,6 +111,26 @@ def playstation_url(content_id, locale="en-us"):
 def playstation_locales(content_id):
     preferred = {"EP": "en-gb", "JP": "ja-jp", "HP": "en-hk"}.get(content_id[:2], "en-us")
     return tuple(dict.fromkeys(("ru-ua", preferred, "en-us")))
+
+
+def redirected_concept(response):
+    match = re.fullmatch(r"(?:https://store\.playstation\.com)?/[a-z]{2}-[a-z]{2}/concept/([0-9]{1,12})/?(?:\?[^#]*)?",
+                         response.headers.get("location", ""))
+    return match[1] if match else None
+
+
+def store_concept_pages(client, content_id, concept_id):
+    concept_id = concept_id or STORE_DISC_CONCEPTS.get(content_id[7:16])
+    if not concept_id:
+        return
+    for locale in playstation_locales(content_id):
+        url = f"https://store.playstation.com/{locale}/concept/{concept_id}"
+        try:
+            props = playstation_props(bounded_get(client, url, 3_000_000))
+        except (httpx.HTTPError, KeyError, TypeError, ValueError, AttributeError):
+            continue
+        if isinstance(props, dict) and str(props.get("conceptId")) == concept_id:
+            yield props, concept_id, locale, url
 
 
 def same_store_title(content_id, candidate):
@@ -276,9 +298,9 @@ def playstation_cache(props, slot):
     return json.loads(payload[1]).get("cache", {})
 
 
-def playstation_slot(props, slot, content_id):
-    product = playstation_cache(props, slot).get("Product:" + content_id, {})
-    return product if product.get("id") == content_id else {}
+def playstation_slot(props, slot, item_id, *, entity="Product"):
+    item = playstation_cache(props, slot).get(f"{entity}:{item_id}", {})
+    return item if isinstance(item, dict) and str(item.get("id")) == item_id else {}
 
 
 def store_base_game(props, product_id):
@@ -289,11 +311,11 @@ def store_base_game(props, product_id):
             and not (isinstance(name, str) and STORE_FRIENDS_PASS.search(store_title_label(name))))
 
 
-def playstation_media(props, content_id, title):
+def playstation_media(props, item_id, title, *, entity="Product"):
     role_urls = {}
     for slot in ("media-carousel", "background-image", "game-title", "upsells"):
-        product = playstation_slot(props, slot, content_id)
-        for item in product.get("media") or []:
+        record = playstation_slot(props, slot, item_id, entity=entity)
+        for item in record.get("media") or []:
             if (isinstance(item, dict) and item.get("type") == "IMAGE"
                     and isinstance(item.get("url"), str) and image_url(item["url"])
                     and urlsplit(item["url"]).netloc == PS_STORE_HOST):
@@ -303,7 +325,7 @@ def playstation_media(props, content_id, title):
         ("background", "GAMEHUB_COVER_ART"), ("background", "SIXTEEN_BY_NINE_BANNER"),
     )
     return [
-        {"title": title, "id": f"{content_id}/{role}", "kind": kind,
+        {"title": title, "id": f"{item_id}/{role}", "kind": kind,
          "source": PS_STORE_SOURCE, "url": role_urls[role], "exact": True}
         for kind, role in roles if role in role_urls
     ]
@@ -381,9 +403,11 @@ def prefer_languages(about, metadata):
             about["localization"][key] = languages or about["localization"][key]
 
 
-def playstation_details(props, content_id, locale, *, platform=None):
-    info = playstation_slot(props, "info", content_id)
-    title = playstation_slot(props, "game-title", content_id)
+def playstation_details(props, content_id, locale, *, platform=None, concept_id=None):
+    item_id = concept_id or content_id
+    entity = "Concept" if concept_id else "Product"
+    info = playstation_slot(props, "info", item_id, entity=entity)
+    title = playstation_slot(props, "game-title", item_id, entity=entity)
     if not (info or title):
         return None
 
@@ -393,11 +417,13 @@ def playstation_details(props, content_id, locale, *, platform=None):
                                 if isinstance(genre, dict) and isinstance(genre.get("value"), str) and genre["value"]))
     publisher = info.get("publisherName") or title.get("publisherName")
     release = info.get("releaseDate") or title.get("releaseDate")
+    if concept_id and isinstance(release, dict):
+        release = release.get("value")
     try:
         release_date = date.fromisoformat(release[:10]).isoformat() if isinstance(release, str) else None
     except ValueError:
         release_date = None
-    notices = playstation_slot(props, "compatibility-notices", content_id).get("compatibilityNoticesByPlatform") or {}
+    notices = playstation_slot(props, "compatibility-notices", item_id, entity=entity).get("compatibilityNoticesByPlatform") or {}
     players = next((entry["value"] for entry in (notices.get("Common") or [])
                     if isinstance(entry, dict) and entry.get("type") == "NO_OF_PLAYERS"
                     and isinstance(entry.get("value"), str) and re.fullmatch(r"\d+(?:[-–]\d+)?", entry["value"])), None)
@@ -406,9 +432,10 @@ def playstation_details(props, content_id, locale, *, platform=None):
                   len(re.findall("[А-Яа-яЁё]", description)) > len(re.findall("[A-Za-z]", description)))
     product_platform = store_platform(content_id)
     platform = platform or product_platform
+    allow_shared = not concept_id and platform == product_platform
     languages = {
-        kind: store_languages(info, field, platform, allow_shared=platform == product_platform)
-        or store_languages(title, field, platform, allow_shared=platform == product_platform)
+        kind: store_languages(info, field, platform, allow_shared=allow_shared)
+        or store_languages(title, field, platform, allow_shared=allow_shared)
         for kind, field in (("screen", "screenLanguages"), ("audio", "spokenLanguages"))
     }
     return {
@@ -601,6 +628,7 @@ def russian_concept(client, product_props, content_id, *, platform=None):
 
 def playstation_about(client, content_id, *, platform=None):
     metadata, failure = None, None
+    concept_id = None
     for locale in playstation_locales(content_id):
         url = playstation_url(content_id, locale)
         try:
@@ -608,6 +636,8 @@ def playstation_about(client, content_id, *, platform=None):
             about = (playstation_details(props, content_id, locale, platform=platform)
                      if store_base_game(props, content_id) else None)
         except httpx.HTTPStatusError as error:
+            if error.response.is_redirect:
+                concept_id = concept_id or redirected_concept(error.response)
             if not (error.response.is_redirect or error.response.status_code in (404, 410)):
                 failure = error
             continue
@@ -637,6 +667,12 @@ def playstation_about(client, content_id, *, platform=None):
                 prefer_languages(about, metadata)
             return about
         metadata = metadata or about
+    for props, concept, locale, url in store_concept_pages(client, content_id, concept_id):
+        about = playstation_details(props, content_id, locale, platform=platform, concept_id=concept)
+        if about and about["description"]:
+            about["url"] = url
+            prefer_languages(about, metadata)
+            return about
     if metadata is None and failure:
         raise failure
     return metadata
@@ -803,11 +839,14 @@ class Artwork:
     def store_media(self, client, title, content_id):
         failure = None
         found = False
+        concept_id = None
         for locale in playstation_locales(content_id):
             url = playstation_url(content_id, locale)
             try:
                 page = bounded_get(client, url, 3_000_000)
             except httpx.HTTPStatusError as error:
+                if error.response.is_redirect:
+                    concept_id = concept_id or redirected_concept(error.response)
                 if not (error.response.is_redirect or error.response.status_code in (404, 410)):
                     raise
                 failure = error
@@ -819,6 +858,9 @@ class Artwork:
                 found = True
                 if candidates := playstation_media(props, content_id, title):
                     return candidates
+        for props, concept, _, _ in store_concept_pages(client, content_id, concept_id):
+            if candidates := playstation_media(props, concept, title, entity="Concept"):
+                return candidates
         if not found and failure:
             raise failure
         return [] if found else None
