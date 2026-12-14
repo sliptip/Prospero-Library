@@ -75,6 +75,14 @@ def run(screenshots, browser_executable):
         page.on("pageerror", lambda error: errors.append(str(error)))
         with server(directory / "data") as base:
             page.goto(base, wait_until="networkidle")
+            favicon = page.locator('head link[rel="icon"]')
+            expect(favicon).to_have_attribute("href", "/art/favicon.png")
+            assert favicon.evaluate("""async link => {
+                const image = new Image();
+                image.src = link.href;
+                await image.decode();
+                return [image.naturalWidth, image.naturalHeight];
+            }""") == [64, 64]
             expect(page.get_by_role("heading", name="Моя библиотека")).to_be_visible()
             rename = page.get_by_role("button", name="Изменить название библиотеки")
             title = page.get_by_role("textbox", name="Название библиотеки")
