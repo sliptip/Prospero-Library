@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ChangeEvent, FormEvent, ReactNode } from 'react'
-import { ArrowLeft, Box, Download, ExternalLink, ImagePlus, Info, Pencil, Plus, RefreshCw, Trash2, X } from 'lucide-react'
+import { ArrowLeft, Box, Download, ExternalLink, History, ImagePlus, Info, Pencil, Plus, RefreshCw, Trash2, X } from 'lucide-react'
 import { Cover } from './Library'
 import { api, compatiblePatchText, dateText, dlcLabel, fileLabel, json, languageList, localText, patchArchive, patchCacheNote, patchFirmwareText, patchLabel, russianSupport, sizeText, unknown } from './model'
 import type { ArtCandidate, CustomLocalization, Dlc, Game, GameAbout, LocalPackage, PatchInfo, Platform, StoreDlc, StoreMatch } from './model'
@@ -288,12 +288,12 @@ function Meta({ name, children, className = '', title }: { name: string; childre
   return <div><dt>{name}</dt><dd className={className} title={title}>{children || unknown}</dd></div>
 }
 
-export function CompatiblePatch({ patch }: { patch: PatchInfo }) {
+function CompatiblePatch({ patch }: { patch: PatchInfo }) {
   const text = compatiblePatchText(patch)
   return text && <Meta name={'Совместимый патч · ' + patch.target} className="mono">{text}</Meta>
 }
 
-export function LatestPatchDate({ patch }: { patch: PatchInfo }) {
+function LatestPatchDate({ patch }: { patch: PatchInfo }) {
   if (!patch.latest) return null
   const value = patch.latest_date
   const label = value?.kind === 'archived' ? 'Добавлен в PP'
@@ -301,7 +301,7 @@ export function LatestPatchDate({ patch }: { patch: PatchInfo }) {
   return <Meta name={label}>{dateText(value?.date)}</Meta>
 }
 
-export function ManualPatchDetails({ patch }: { patch: PatchInfo }) {
+function ManualPatchDetails({ patch }: { patch: PatchInfo }) {
   const manual = patch.manual
   if (!manual) return null
   return <>
@@ -504,6 +504,7 @@ export function GamePage({ game, back, edit, art, updates, updating, removed, on
 }) {
   const [remove, setRemove] = useState(false)
   const [showManualPatch, setShowManualPatch] = useState(false)
+  const [showHistory, setShowHistory] = useState(false)
   const [forgetDlc, setForgetDlc] = useState<LocalPackage | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -639,6 +640,7 @@ export function GamePage({ game, back, edit, art, updates, updating, removed, on
           <LatestPatchDate patch={game.patch} />
           <CompatiblePatch patch={game.patch} />
           <Meta name="Источник">{game.patch.latest?.source || game.patch.check?.source}</Meta>
+          {game.patch.check?.checked_at && <Meta name="Последняя проверка">{dateText(game.patch.check.checked_at)}</Meta>}
           <ManualPatchDetails patch={game.patch} />
         </dl>
         {game.patch.cached && <p className="muted note">{patchCacheNote(game.patch)}</p>}
@@ -650,7 +652,16 @@ export function GamePage({ game, back, edit, art, updates, updating, removed, on
           <button className="text-button" aria-haspopup="dialog" onClick={() => setShowManualPatch(true)}>
             <Pencil size={13} /> {game.patch.manual ? 'Изменить ручной патч' : 'Указать патч вручную'}
           </button>
+          {game.patch.history.length > 0 && <button className="text-button" aria-expanded={showHistory}
+            onClick={() => setShowHistory(!showHistory)}><History size={15} /> История</button>}
         </div>
+        {showHistory && <ul className="history-list">
+          {game.patch.history.map(patch => <li key={patch.version + patch.source}>
+            <strong className="mono">{patch.version}</strong><span title={patch.firmware ?? undefined}>
+              {patch.firmware ? 'FW ' + patchFirmwareText(patch.firmware) : 'Прошивка неизвестна'}</span>
+            <span>{patch.source}</span><span>{dateText(patch.checked_at)}</span>
+          </li>)}
+        </ul>}
       </section>
       {dlc.length > 0 && <section className="panel span-two">
         <h2>Дополнения <span className="count-badge">{dlc.length}</span></h2>

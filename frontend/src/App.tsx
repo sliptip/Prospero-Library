@@ -38,8 +38,11 @@ export function App() {
   const [starting, setStarting] = useState(false)
   const input = useRef<HTMLInputElement>(null)
 
-  const refresh = useCallback(async () => {
-    const [items, settings] = await Promise.all([api<Game[]>('/games'), api<Settings>('/settings').catch(() => null)])
+  const refresh = useCallback(async (gamesOnly = false) => {
+    const [items, settings] = await Promise.all([
+      api<Game[]>('/games'),
+      gamesOnly ? null : api<Settings>('/settings').catch(() => null),
+    ])
     setGames(items)
     if (settings) {
       setHideRecent(settings.hide_recent)
@@ -93,7 +96,7 @@ export function App() {
         const next = latest && latest.id > result.id ? latest : result
         if (next.id !== result.id && jobOpen) setFinishedReport(previous => previous ?? result)
         setJob(current => current && current.id > next.id ? current : next)
-        if (!active(result)) void refresh().catch(showError)
+        if (!active(result)) void refresh(result.kind === 'updates').catch(showError)
       }).catch(failure => { if (mounted) { showError(failure); setJob(null) } })
     }, 700)
     return () => { mounted = false; clearTimeout(timer) }

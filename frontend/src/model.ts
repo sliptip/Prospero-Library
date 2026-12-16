@@ -99,20 +99,28 @@ export function patchCacheNote(patch: PatchInfo) {
     : 'По сохранённым данным'
 }
 
+export function patchReference(patch: PatchInfo) {
+  return patch.manual_active
+    ? { update: patch.manual, note: 'Версия указана вручную' }
+    : { update: patch.latest, note: patchCacheNote(patch) }
+}
+
 export function gameCount(count: number) {
   const tens = count % 100
   const ones = count % 10
   return count + ' ' + (tens >= 11 && tens <= 14 ? 'игр' : ones === 1 ? 'игра' : ones >= 2 && ones <= 4 ? 'игры' : 'игр')
 }
 
+const sizeFormat = new Intl.NumberFormat('ru', { maximumFractionDigits: 2 })
+const dateFormat = new Intl.DateTimeFormat('ru', { day: 'numeric', month: 'long', year: 'numeric' })
+
 export function sizeText(size: number | null) {
   if (size === null) return '—'
-  return new Intl.NumberFormat('ru', { maximumFractionDigits: 2 }).format(size / 1024 ** 3) + ' ГиБ'
+  return sizeFormat.format(size / 1024 ** 3) + ' ГиБ'
 }
 
 export function dateText(value?: string | null) {
-  return value ? new Intl.DateTimeFormat('ru', { day: 'numeric', month: 'long', year: 'numeric' })
-    .format(new Date(value.length === 10 ? value + 'T12:00:00' : value)) : unknown
+  return value ? dateFormat.format(new Date(value.length === 10 ? value + 'T12:00:00' : value)) : unknown
 }
 
 export function localText(text: boolean | null, audio: boolean | null) {

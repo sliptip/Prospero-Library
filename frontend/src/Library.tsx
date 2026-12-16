@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import { ArrowDownUp, ArrowRight, Check, ChevronDown, CircleArrowUp, CircleCheck, Gamepad2, Grid2X2, GripVertical, LibraryBig, List, Pencil, ScanLine, SlidersHorizontal, X } from 'lucide-react'
-import { Game, PatchInfo, availableDlcCount, gameCount, patchCacheNote, patchLabel, russianSupport, sizeText, stored } from './model'
+import { Game, PatchInfo, availableDlcCount, gameCount, patchLabel, patchReference, russianSupport, sizeText, stored } from './model'
 
 type Props = { games: Game[]; hideRecent: boolean; query: string; open: (game: Game) => void; scan: () => void;
   libraryTitle: string; saveTitle: (title: string) => Promise<void>; scanning: boolean;
@@ -26,7 +26,7 @@ function CollectionPatchStatus({ patch }: { patch: PatchInfo }) {
   const { state } = patch
   if (state !== 'current' && state !== 'available') return null
   const Icon = state === 'current' ? CircleCheck : CircleArrowUp
-  const tooltip = [patchLabel[state], patch.manual_active ? 'Версия указана вручную' : patchCacheNote(patch)].filter(Boolean).join(' · ')
+  const tooltip = [patchLabel[state], patchReference(patch).note].filter(Boolean).join(' · ')
   return <span className={'collection-patch-status ' + state} role="img" aria-label={patchLabel[state]} title={tooltip}>
     <Icon size={13} aria-hidden="true" />
   </span>

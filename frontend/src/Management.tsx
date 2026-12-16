@@ -1,55 +1,58 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
-import { Clipboard, Download, FileText, Folder, History, Info, Plus, RefreshCw, RotateCcw, ScanLine, Trash2, X } from 'lucide-react'
-import { CompatiblePatch, Dialog, LatestPatchDate, ManualPatchDetails } from './Game'
+import { ArrowRight, Clipboard, Download, FileText, Folder, History, Info, Plus, RefreshCw, RotateCcw, ScanLine, Trash2, X } from 'lucide-react'
+import { Dialog } from './Game'
 import { Cover } from './Library'
-import { api, dateText, json, patchCacheNote, patchFirmwareText, patchLabel, unknown } from './model'
+import { api, json, patchFirmwareText, patchReference, unknown } from './model'
 import type { Game, Job, Root, Settings } from './model'
 
 export function Updates({ games, open, start, busy }: {
   games: Game[]; open: (id: number) => void; start: (id?: number) => void; busy: boolean;
 }) {
-  const [expanded, setExpanded] = useState<number | null>(null)
+  const available = games.filter(game => game.patch.state === 'available')
   return <>
-    <div className="page-intro section-heading">
-      <div><h1>Обновления</h1><p>Версии патчей и требования к прошивке</p></div>
-      <button className="button primary" disabled={busy || !games.length} onClick={() => start()}><RefreshCw size={17} /> Проверить все</button>
+    <div className="page-intro section-heading updates-heading">
+      <div className="section-title"><h1>Обновления</h1><span className="count-badge">{available.length}</span></div>
+      <button className="button primary" disabled={busy || !games.length} onClick={() => start()}
+        title="Проверить обновления для всей библиотеки"><RefreshCw size={17} /> Перепроверить все</button>
     </div>
-    <div className="management-stack">
-      {!games.length && <div className="empty-state"><p>Добавьте игры в библиотеку.</p></div>}
-      {games.map(game => <section key={game.id} className="panel update-card">
-        <div className="update-title">
-          <Cover game={game} />
-          <div><button className="text-button" onClick={() => open(game.id)}>{game.title}</button><div className="muted mono">{game.title_id}</div></div>
-          <span className={'patch-status ' + game.patch.state}>{patchLabel[game.patch.state]}</span>
-          <button className="icon-button" onClick={() => start(game.id)} disabled={busy} title="Проверить игру" aria-label={'Проверить ' + game.title}><RefreshCw size={17} /></button>
+    {!available.length ? <div className="empty-state">
+      <p>{games.length ? 'Доступных обновлений пока не найдено.' : 'Добавьте игры в библиотеку.'}</p>
+    </div> : <div className="update-list">
+      <div className="update-columns muted" aria-hidden="true">
+        <span>Игра</span><span>В коллекции</span><span>Доступно</span><span>Прошивка</span>
+      </div>
+      {available.map(game => {
+        const { update, note } = patchReference(game.patch)
+        return <div key={game.id} className="update-row">
+          <button className="update-info" onClick={() => open(game.id)}>
+            <div className="update-game">
+              <Cover game={game} />
+              <div className="tile-text">
+                <strong>{game.title}</strong>
+                <span><span className="platform">{game.platform}</span> {game.title_id}</span>
+              </div>
+            </div>
+            <span className="update-current">
+              <small>В коллекции</small>
+              <span className="mono">{game.collection_version}</span>
+              <ArrowRight size={15} aria-hidden="true" />
+            </span>
+            <span>
+              <small>Доступно</small>
+              <strong className="mono accent-text">{update?.version || unknown}</strong>
+              {note && <span className="update-note muted">{note}</span>}
+            </span>
+            <span>
+              <small>Прошивка</small>
+              <span className="mono" title={update?.firmware ?? undefined}>{patchFirmwareText(update?.firmware)}</span>
+            </span>
+          </button>
+          <button className="icon-button" onClick={() => start(game.id)} disabled={busy}
+            title="Перепроверить игру" aria-label={'Перепроверить ' + game.title}><RefreshCw size={17} /></button>
         </div>
-        <dl className="meta-grid update-meta">
-          <div><dt>В коллекции</dt><dd className="mono">{game.collection_version || unknown}</dd></div>
-          <div><dt>Последний официальный</dt><dd className="mono">{game.patch.latest?.version || unknown}</dd></div>
-          <div><dt>Прошивка патча</dt><dd className="mono" title={game.patch.latest?.firmware ?? undefined}>
-            {patchFirmwareText(game.patch.latest?.firmware)}</dd></div>
-          <LatestPatchDate patch={game.patch} />
-          <CompatiblePatch patch={game.patch} />
-          <ManualPatchDetails patch={game.patch} />
-        </dl>
-        {game.patch.cached && <p className="muted note">{patchCacheNote(game.patch)}</p>}
-        {game.patch.check?.message && <p className="muted note">{game.patch.check.message}</p>}
-        <div className="section-heading update-footer">
-          <span className="muted"> {game.patch.check?.checked_at ?
-            'Проверено ' + dateText(game.patch.check.checked_at) + ' · ' + game.patch.check.source : 'Проверка ещё не запускалась'}</span>
-          {game.patch.history.length > 0 && <button className="text-button" aria-expanded={expanded === game.id}
-            onClick={() => setExpanded(expanded === game.id ? null : game.id)}><History size={16} /> История</button>}
-        </div>
-        {expanded === game.id && <ul className="history-list">
-          {game.patch.history.map(patch => <li key={patch.version + patch.source}>
-            <strong className="mono">{patch.version}</strong><span title={patch.firmware ?? undefined}>
-              {patch.firmware ? 'FW ' + patchFirmwareText(patch.firmware) : 'Прошивка неизвестна'}</span>
-            <span>{patch.source}</span><span>{dateText(patch.checked_at)}</span>
-          </li>)}
-        </ul>}
-      </section>)}
-    </div>
+      })}
+    </div>}
   </>
 }
 
@@ -89,6 +92,24 @@ function RootForm({ root, close, save }: { root: Root | null; close: () => void;
   </Dialog>
 }
 
+function ParserHelp({ close }: { close: () => void }) {
+  return <Dialog title="Как настроить PKG-парсер" close={close}>
+    <div className="dialog-body parser-help">
+      <p>При сканировании <code>fpkg-cli</code> читает из PKG название игры, Title ID, версию и требуемую прошивку.
+        Для PS4 он также помогает отличить основную игру от патчей и DLC. Для ручного добавления игр парсер не требуется.</p>
+      <ol className="setup-steps">
+        <li>Откройте <a href="https://github.com/thanhsondev/PSVIETHOA-FPKG-Builder/releases/latest" target="_blank" rel="noreferrer">релизы PSVIETHOA FPKG Builder</a>.
+          В разделе Assets скачайте архив с окончанием <code>Windows-x64.zip</code> и распакуйте его.</li>
+        <li>Укажите в настройках путь к распакованной папке или к файлу <code>fpkg-cli.exe</code> и нажмите «Сохранить».</li>
+        <li>Нажмите «Скопировать CLI в Prospero», затем «Проверить CLI». При успешном запуске появится справка парсера.</li>
+      </ol>
+      <p><strong>Установка вручную.</strong> Рядом с EXE Prospero создайте папку <code>tools\fpkg-cli</code>.
+        Скопируйте туда <code>fpkg-cli.exe</code> и его библиотеки из той же сборки, включая <code>libScePubTools.dll</code>,
+        если она поставляется отдельно. Нажмите «Проверить CLI».</p>
+    </div>
+  </Dialog>
+}
+
 function SteamGridKeyDialog({ showHelp, close, save }: {
   showHelp: boolean; close: () => void; save: (key: string) => Promise<void>;
 }) {
@@ -118,7 +139,7 @@ function SteamGridKeyDialog({ showHelp, close, save }: {
         </label>
         <button type="button" className="text-button span-two" aria-expanded={help} aria-controls="steamgrid-key-help"
           onClick={() => setHelp(!help)}><Info size={15} /> Где взять ключ?</button>
-        <ol id="steamgrid-key-help" className="steamgrid-key-help span-two" hidden={!help}>
+        <ol id="steamgrid-key-help" className="setup-steps span-two" hidden={!help}>
           <li>Войди в свой аккаунт SteamGridDB.</li>
           <li>Открой <a href="https://www.steamgriddb.com/profile/preferences/api" target="_blank" rel="noreferrer">Preferences → API</a> и создай ключ.</li>
           <li>Скопируй ключ в поле выше и нажми «Сохранить».</li>
@@ -149,6 +170,8 @@ export function SettingsPage({ refresh, setHideRecent, scan, running, openJourna
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [cli, setCli] = useState('')
+  const [parserHelp, setParserHelp] = useState(false)
+  const wasRunning = useRef(running)
   async function load() {
     const [configuration, files] = await Promise.all([api<Settings>('/settings'), api<string[]>('/backups')])
     setSettings(configuration)
@@ -156,7 +179,8 @@ export function SettingsPage({ refresh, setHideRecent, scan, running, openJourna
   }
   useEffect(() => { void load().catch(failure => setError(failure.message)) }, [])
   useEffect(() => {
-    if (!running) void api<Settings>('/settings').then(setSettings).catch(() => {})
+    if (wasRunning.current && !running) void api<Settings>('/settings').then(setSettings).catch(() => {})
+    wasRunning.current = running
   }, [running])
   async function action(callback: () => Promise<void>, reportError = setError) {
     setBusy(true)
@@ -222,7 +246,12 @@ export function SettingsPage({ refresh, setHideRecent, scan, running, openJourna
         </div>
       </section>
       <section className="panel">
-        <h2>Локальный PKG-парсер</h2>
+        <div className="section-heading">
+          <h2>Локальный PKG-парсер</h2>
+          <button type="button" className="text-button" aria-haspopup="dialog" onClick={() => setParserHelp(true)}>
+            <Info size={16} /> Инструкция
+          </button>
+        </div>
         {settings.cli_local && <p className="positive cli-local">Активна копия из tools/fpkg-cli</p>}
         <form id="settings-form" onSubmit={submit} className="form-grid">
           <label className="field span-two">Путь к fpkg-cli или его папке установки<input value={settings.cli_path}
@@ -290,6 +319,7 @@ export function SettingsPage({ refresh, setHideRecent, scan, running, openJourna
         <p className="muted">Результаты сканирования, проверки обновлений и ошибки приложения.</p>
       </section>
     </div>}
+    {parserHelp && <ParserHelp close={() => setParserHelp(false)} />}
     {steamGridDialog && <SteamGridKeyDialog showHelp={steamGridDialog === 'help'} close={() => setSteamGridDialog(null)} save={async key => {
       const { providers } = await api<Pick<Settings, 'providers'>>('/settings/artwork', json('PATCH', { STEAMGRIDDB_API_KEY: key }))
       setSettings(current => current && { ...current, providers })

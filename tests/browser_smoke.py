@@ -174,7 +174,12 @@ def run(screenshots, browser_executable):
             expect(page.get_by_text("Версия для сравнения · Вручную")).to_be_visible()
             page.get_by_role("button", name="К библиотеке").click()
             expect(tile.get_by_role("img", name="Актуальная версия")).to_have_attribute("title", re.compile("вручную"))
-
+            updates = page.get_by_role("link", name="Обновления", exact=True)
+            updates.click()
+            expect(page.locator(".update-row")).to_have_count(0)
+            expect(page.get_by_text("Доступных обновлений пока не найдено.")).to_be_visible()
+            expect(page.get_by_role("button", name="Перепроверить все")).to_be_enabled()
+            page.get_by_role("link", name="Библиотека").click()
             tile.click()
             page.get_by_role("button", name="Изменить ручной патч").click()
             dialog = page.get_by_role("dialog", name="Изменить ручной патч")
@@ -186,6 +191,12 @@ def run(screenshots, browser_executable):
             expect(page.get_by_text("Есть обновление", exact=True)).to_be_visible()
             expect(page.get_by_text("Совместимый патч · 13.60")).to_be_visible()
             expect(page.get_by_text("01.009.000 · Вручную", exact=True)).to_be_visible()
+            updates.click()
+            row = page.locator(".update-row")
+            expect(row.get_by_text("01.009.000", exact=True)).to_be_visible()
+            expect(row.get_by_text("13.60", exact=True)).to_be_visible()
+            expect(row).to_contain_text("Версия указана вручную")
+            row.locator(".update-info").click()
             page.reload(wait_until="networkidle")
             expect(page.get_by_text("Версия для сравнения · Вручную")).to_be_visible()
             page.get_by_role("button", name="Изменить ручной патч").click()
@@ -197,6 +208,14 @@ def run(screenshots, browser_executable):
             expect(tile.get_by_role("img", name="Есть обновление")).not_to_be_visible()
 
             page.get_by_role("link", name="Настройки").click()
+            page.get_by_role("button", name="Инструкция").click()
+            parser_help = page.get_by_role("dialog", name="Как настроить PKG-парсер")
+            expect(parser_help.get_by_role("link")).to_have_attribute(
+                "href", "https://github.com/thanhsondev/PSVIETHOA-FPKG-Builder/releases/latest")
+            for value in ("fpkg-cli.exe", "libScePubTools.dll", r"tools\fpkg-cli", "Проверить CLI"):
+                expect(parser_help).to_contain_text(value)
+            page.keyboard.press("Escape")
+            expect(parser_help).not_to_be_visible()
             page.get_by_role("button", name="Где взять ключ SteamGridDB?").click()
             steamgrid_help = page.get_by_role("dialog", name="Настройки SteamGridDB")
             expect(steamgrid_help.get_by_role("link", name="Preferences → API")).to_have_attribute(
@@ -375,7 +394,16 @@ def run(screenshots, browser_executable):
             expect(page.get_by_text("14.20", exact=True)).to_have_attribute("title", "14.20.00.07")
             expect(page.get_by_text("Нет в полученном списке", exact=True)).to_be_visible()
             capture(page, screenshots, "Prospero-Card.png")
-            page.get_by_role("link", name="Обновления", exact=True).click()
+            updates.click()
+            expect(row.get_by_text("01.000.000", exact=True)).to_be_visible()
+            expect(row.get_by_text("01.001.004", exact=True)).to_be_visible()
+            expect(row.get_by_text("14.20", exact=True)).to_have_attribute("title", "14.20.00.07")
+            capture(page, screenshots, "Prospero-Updates.png")
+            page.set_viewport_size({"width": 390, "height": 844})
+            expect(row.get_by_text("01.001.004", exact=True)).to_be_visible()
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            page.set_viewport_size({"width": 1440, "height": 1000})
+            row.locator(".update-info").click()
             expect(page.get_by_text("Нет в полученном списке", exact=True)).to_be_visible()
             page.get_by_role("button", name="История").click()
             expect(page.get_by_text("FW 14.20", exact=True)).to_have_attribute("title", "14.20.00.07")
@@ -673,6 +701,19 @@ def run(screenshots, browser_executable):
             expect(disk.locator(".disk-file").first.locator("code")).to_have_text(cuphead_path)
             expect(disk.locator(".disk-file").last).to_contain_text("Файл недоступен")
             expect(disk.locator(".disk-file").last.locator("code")).to_have_text(update_path)
+            updates.click()
+            expect(row).to_have_count(1)
+            expect(row).to_contain_text("Castlevania")
+            expect(page.locator(".updates-heading .count-badge")).to_have_text("1")
+            job = {"id": 99, "kind": "updates", "status": "done",
+                   "report": {"found": 1, "updated": 1, "skipped": 0, "errors": 0, "issues": []}}
+            page.route("**/api/updates*", lambda route: route.fulfill(json=job))
+            for button, suffix in [(row.locator(".icon-button"), "?game_id=1"),
+                                   (page.get_by_role("button", name="Перепроверить все"), "")]:
+                with page.expect_request(restarted + "/api/updates" + suffix) as request:
+                    button.click()
+                assert request.value.method == "POST"
+                page.get_by_role("dialog", name="Проверка обновлений").press("Escape")
             assert not errors, errors
     print("Browser smoke passed: desktop/tablet/phone, manual patch, journal, edit, artwork, manual order, restart, backup and restore.")
 
