@@ -1,0 +1,23 @@
+name: Remove merged PlayStation fallback branch
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/cleanup-merged-branch.yml]
+
+permissions:
+  contents: write
+
+jobs:
+  cleanup:
+    if: github.repository == 'sliptip/Prospero-Library' && github.event.before == '0420881223c659a1b8c6a8b4f345da90e54bf7be'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Delete only the verified and merged branch tip
+        run: |
+          branch=refs/heads/fix/playstation-concept-fallback
+          tip=7d251ee16a85a083fd13df79bff20423f0fbeb18
+          git merge-base --is-ancestor "$tip" HEAD
+          git push --force-with-lease="$branch:$tip" origin ":$branch"
