@@ -24,6 +24,11 @@ STORE_PRODUCT_SETTING = "store_product:"
 CONFIRMED_STORE_PRODUCT = "confirmed:"
 STORE_FULL_GAME_TYPES = {"FULL_GAME", "GAME_BUNDLE"}
 STORE_FRIENDS_PASS = re.compile(r"(?:^| )friends pass$")
+STORE_EDITION_SUFFIX = re.compile(
+    r" (?:(?:ps5 pro )?enhanced|remastered|goty|"
+    r"(?:definitive|complete|ultimate|digital deluxe|deluxe|special|standard|gold|"
+    r"game of the year|goty|remastered|enhanced|anniversary|premium|legendary) edition)$"
+)
 PS_STORE_PRODUCT = re.compile(r"[A-Z]{2}[0-9]{4}-(?:PPSA|CUSA)[0-9]{5}_00-[A-Z0-9]{16}")
 STORE_PRODUCT_ALIASES = {
     "UP2045-CUSA27069_00-NSTW000000000000": "UP2045-PPSA03332_00-6824837102800807",
@@ -210,45 +215,70 @@ def full_store_offer(data, *, product_id=None):
     return None
 
 
+def store_title_variants(name):
+    # Keep the original URL first and bound retries for stacked edition labels.
+    yield name
+    for _ in range(3):
+        shorter = STORE_EDITION_SUFFIX.sub("", name)
+        if shorter == name:
+            break
+        yield shorter
+        name = shorter
+
+
 def find_store_matches(client, title, content_id, *, all_editions=False):
     name = store_title_label(title)
-    if not name or name == content_id[7:16].lower():
-        return None, []
     locale = {"EP": "en-gb", "JP": "ja-jp", "HP": "en-hk"}.get(content_id[:2], "en-us")
-    short_name = re.sub(r"(?: ps5 pro)? enhanced$", "", name)
-    for candidate in dict.fromkeys((name, short_name)):
-        if not candidate:
-            return None, []
+    editions = {}
+    for candidate in store_title_variants(name):
+        if not candidate or candidate == content_id[7:16].lower():
+            break
         slug = quote(candidate.replace(" ", "-"), safe="-")
         links = PlayStationEditionLinks(candidate, content_id, include_package=all_editions)
+        links.labels.add(name)
         try:
             page = bounded_get(client, f"https://www.playstation.com/{locale}/games/{slug}/", 4_000_000)
             links.feed(page.decode("utf-8", errors="replace"))
             links.close()
-            break
         except httpx.HTTPStatusError as error:
             logger.info("PlayStation: %s для %s вернул HTTP %s", slug, content_id, error.response.status_code)
             if not (error.response.is_redirect or error.response.status_code in (404, 410)):
-                return None, []
+                break
+            continue
         except (httpx.HTTPError, ValueError) as error:
             logger.info("PlayStation: поиск страницы для %s не удался (%s)", content_id, type(error).__name__)
-            return None, []
-    else:
-        return None, []
+            break
+        product, options = store_page_matches(client, links, locale, title, candidate, all_editions)
+        # Manual selection must reach the same fallback even if the original PKG is listed.
+        editions.update((option["id"], option) for option in options)
+        if any(item != content_id for item in editions):
+            return product, list(editions.values())
+    return None, list(editions.values())
+
+
+def store_page_matches(client, links, locale, title, candidate, all_editions):
+    name = store_title_label(title)
+    content_id = links.content_id
+
+    def eligible(offer):
+        product = offer["id"]
+        if product == content_id and not all_editions:
+            return False
+        if candidate == name or same_store_title(content_id, product):
+            return True
+        # A shortened slug can lead to another game. Only offer matching titles for manual selection.
+        return candidate in store_title_variants(store_title_label(offer["name"]))
 
     choices = {}
     entries = links.offer.get("skus")
     for entry in [links.offer, *(entries[:20] if isinstance(entries, list) else [])]:
-        if (isinstance(entry, dict) and (offer := full_store_offer(entry))
-                and (all_editions or offer["id"] != content_id)):
+        if isinstance(entry, dict) and (offer := full_store_offer(entry)) and eligible(offer):
             choices[offer["id"]] = offer
     for product in sorted(links.matches):
         choices.setdefault(product, {"id": product, "name": title, "platform": store_platform(product)})
-    if candidate != name:
-        choices = {product: offer for product, offer in choices.items() if same_store_title(content_id, product)}
     exact = [product for product in choices if same_store_title(content_id, product)]
     if not all_editions and len(exact) == 1:
-        return exact[0], list(choices.values())
+        return exact[0], [choices[exact[0]]]
 
     concept = links.offer.get("conceptId") or links.concept_id
     if isinstance(concept, (str, int)) and re.fullmatch(r"[0-9]{1,12}", str(concept)):
@@ -262,9 +292,7 @@ def find_store_matches(client, title, content_id, *, all_editions=False):
                         if key.startswith("Product:") and isinstance(entry, dict) and (
                             offer := full_store_offer(entry, product_id=key.removeprefix("Product:"))
                         ):
-                            if (all_editions or offer["id"] != content_id) and (
-                                candidate == name or same_store_title(content_id, offer["id"])
-                            ):
+                            if eligible(offer):
                                 choices[offer["id"]] = offer
                 if (not all_editions and default in choices and same_store_title(content_id, default)
                         and store_title_label(choices[default]["name"]) == name):

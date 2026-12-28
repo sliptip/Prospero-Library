@@ -1212,6 +1212,86 @@ class LocalCatalogTest(unittest.TestCase):
         self.assertEqual(product, official)
         self.assertEqual([option["id"] for option in options], [official])
 
+    def test_remastered_store_fallback_requires_choice_for_another_title_id(self):
+        package = "EP4497-PPSA04021_00-0000000000GOTY11"
+        product = "EP4497-PPSA03977_00-00000000000GOTY8"
+        title = "The Witcher 3 Wild Hunt Remastered"
+        with sqlite3.connect(self.data / "library.db") as db:
+            db.execute("UPDATE games SET title=?, title_id='PPSA04021' WHERE id=1", (title,))
+            db.execute("UPDATE builds SET content_id=? WHERE game_id=1", (package,))
+        requests = []
+
+        def respond(request):
+            path = request.url.path
+            requests.append(path)
+            if path.endswith(package):
+                return httpx.Response(302, headers={"Location": "/en-us/product/" + package})
+            if path == "/en-gb/games/the-witcher-3-wild-hunt-remastered/":
+                return httpx.Response(404)
+            if path == "/en-gb/games/the-witcher-3-wild-hunt/":
+                return httpx.Response(200, text='<meta name="conceptId" content="204794">')
+            if path == "/en-gb/concept/204794":
+                record = {"id": product, "storeDisplayClassification": "FULL_GAME",
+                          "name": "The Witcher 3: Wild Hunt — Complete Edition"}
+                cache = {"Product:" + product: record, "Concept:204794": {"defaultProduct": {"__ref": "Product:" + product}}}
+                fields = {"conceptId": "204794"}
+            elif path == "/ru-ua/product/" + product:
+                cache = {"Product:" + product: {"id": product, "storeDisplayClassification": "FULL_GAME",
+                         "descriptions": [{"type": "LONG", "value": "Описание игры на русском языке."}],
+                         "media": [{"role": "MASTER", "type": "IMAGE", "url": "https://image.api.playstation.com/cover.jpg"}]}}
+                fields = {"productId": product, "locale": "ru-ua"}
+            else:
+                raise AssertionError(path)
+            slot = {"text": "<script>" + json.dumps({"cache": cache}) + "</script>"}
+            props = {**fields, "batarangs": {"info": slot, "game-title": slot}}
+            page = json.dumps({"props": {"pageProps": props}}).replace("<", r"\u003c")
+            return httpx.Response(200, text=f'<script id="__NEXT_DATA__">{page}</script>')
+
+        client = httpx.Client
+        with patch.object(artwork.httpx, "Client", side_effect=lambda **kw: client(transport=httpx.MockTransport(respond), **kw)):
+            about = "/api/games/1/about"
+            options = self.client.get(about).json()["match_options"]
+            self.assertEqual([option["id"] for option in options], [product])
+            self.assertFalse(any(path.endswith(product) for path in requests))
+            choice = self.client.put("/api/games/1/store-product", json={"product_id": product})
+            self.assertEqual(choice.json()["language"], "ru")
+            requests.clear()
+            self.assertEqual(self.client.get(about).json(), choice.json())
+            self.assertEqual(requests, [])
+            items = self.client.post("/api/games/1/artwork/search").json()["items"]
+            self.assertEqual(items[0]["url"], "https://image.api.playstation.com/cover.jpg")
+            self.assertEqual(self.initial()["content_id"], package)
+            self.assertEqual(self.initial()["title_id"], "PPSA04021")
+
+    def test_store_shortens_only_trailing_editions_and_filters_unrelated_offers(self):
+        package = "EP0001-PPSA12345_00-0000000000000000"
+        product = "EP0001-PPSA23456_00-0000000000000001"
+        requests = []
+
+        def respond(request):
+            requests.append(request.url.path)
+            if request.url.path.endswith("-complete-edition/"):
+                data = html.escape(json.dumps({"productId": package, "name": "Remastered Tales", "productType": "FULL_GAME"}))
+                return httpx.Response(200, text=f'<body data-product-info="{data}">')
+            if request.url.path.endswith("-definitive-edition/"):
+                return httpx.Response(410)
+            offers = [{"productId": product, "name": "Remastered Tales", "productType": "FULL_GAME"},
+                      {"productId": "EP0001-PPSA99999_00-0000000000000002", "name": "Another Game", "productType": "FULL_GAME"},
+                      {"productId": "EP0001-PPSA11111_00-0000000000000003", "name": "Remastered Tales", "productType": "DEMO"}]
+            data = html.escape(json.dumps({"skus": offers}), quote=True)
+            return httpx.Response(200, text=f'<body data-product-info="{data}">')
+
+        title = "Remastered Tales Definitive Edition Complete Edition PS5"
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            match, options = artwork.find_store_matches(client, title, package)
+        self.assertIsNone(match)
+        self.assertEqual([option["id"] for option in options], [product])
+        self.assertEqual(requests, ["/en-gb/games/remastered-tales-definitive-edition-complete-edition/",
+                                    "/en-gb/games/remastered-tales-definitive-edition/", "/en-gb/games/remastered-tales/"])
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            _, choices = artwork.find_store_matches(client, title, package, all_editions=True)
+        self.assertEqual([option["id"] for option in choices], [package, product])
+
     def test_windows_manifest_verifier_keeps_tls_checks(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(patches.sys, "platform", "win32"):
             verifier = patches.manifest_verifier()
