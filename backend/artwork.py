@@ -22,7 +22,7 @@ PS_STORE_HOST = "image.api.playstation.com"
 PS_STORE_SOURCE = "PlayStation Store"
 STORE_PRODUCT_SETTING = "store_product:"
 CONFIRMED_STORE_PRODUCT = "confirmed:"
-STORE_FULL_GAME_TYPES = {"FULL_GAME", "GAME_BUNDLE"}
+STORE_FULL_GAME_TYPES = {"FULL_GAME", "GAME_BUNDLE", "PREMIUM_EDITION"}
 STORE_FRIENDS_PASS = re.compile(r"(?:^| )friends pass$")
 STORE_EDITION_SUFFIX = re.compile(
     r" (?:(?:ps5 pro )?enhanced|remastered|goty|"

@@ -1212,6 +1212,31 @@ class LocalCatalogTest(unittest.TestCase):
         self.assertEqual(product, official)
         self.assertEqual([option["id"] for option in options], [official])
 
+    def test_store_uses_matching_premium_edition_without_another_region_or_picker(self):
+        package = "EP4497-PPSA04021_00-0000000000GOTY11"
+        cover = "https://image.api.playstation.com/vulcan/cover.png"
+        product = {
+            "id": package, "storeDisplayClassification": "PREMIUM_EDITION",
+            "name": "Ведьмак 3: Дикая Охота — Обновлённое издание",
+            "descriptions": [{"type": "LONG", "value": "Описание игры на русском языке."}],
+            "media": [{"role": "PORTRAIT_BANNER", "type": "IMAGE", "url": cover}],
+        }
+        cache = json.dumps({"cache": {"Product:" + package: product}})
+        slot = {"text": f"<script>{cache}</script>"}
+        props = {"productId": package, "locale": "ru-ua", "batarangs": {"game-title": slot, "info": slot}}
+        payload = json.dumps({"props": {"pageProps": props}}).replace("<", r"\u003c")
+
+        def respond(request):
+            self.assertEqual(str(request.url), artwork.playstation_url(package, "ru-ua"))
+            return httpx.Response(200, text=f'<script id="__NEXT_DATA__">{payload}</script>')
+
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            details = artwork.playstation_about(client, package)
+            items = artwork.Artwork().playstation(client, "The Witcher 3: Wild Hunt — Remastered", package)
+        self.assertEqual(details["language"], "ru")
+        self.assertEqual(details["description"], product["descriptions"][0]["value"])
+        self.assertEqual([item["url"] for item in items], [cover])
+
     def test_remastered_store_fallback_requires_choice_for_another_title_id(self):
         package = "EP4497-PPSA04021_00-0000000000GOTY11"
         product = "EP4497-PPSA03977_00-00000000000GOTY8"
@@ -1231,8 +1256,8 @@ class LocalCatalogTest(unittest.TestCase):
             if path == "/en-gb/games/the-witcher-3-wild-hunt/":
                 return httpx.Response(200, text='<meta name="conceptId" content="204794">')
             if path == "/en-gb/concept/204794":
-                record = {"id": product, "storeDisplayClassification": "FULL_GAME",
-                          "name": "The Witcher 3: Wild Hunt — Complete Edition"}
+                record = {"id": product, "storeDisplayClassification": "PREMIUM_EDITION",
+                          "name": "The Witcher 3: Wild Hunt — Remastered"}
                 cache = {"Product:" + product: record, "Concept:204794": {"defaultProduct": {"__ref": "Product:" + product}}}
                 fields = {"conceptId": "204794"}
             elif path == "/ru-ua/product/" + product:

@@ -1,5 +1,9 @@
 # Изменения
 
+## 0.2.18 — 28.12.2026
+
+- Исправлена загрузка описаний и оформления для игр, которые PlayStation Store относит к категории PREMIUM_EDITION. Для «Ведьмака 3» с Title ID PPSA04021 Prospero находит русское описание, обложку и фон по исходному Content ID.
+
 ## 0.2.17 — 28.12.2026
 
 - Если PlayStation Store не находит игру по полному названию, Prospero повторяет поиск без уточнений вроде Remastered, Complete Edition и Definitive Edition. Это помогает найти описание и обложку для таких игр, как The Witcher 3: Wild Hunt Remastered.
